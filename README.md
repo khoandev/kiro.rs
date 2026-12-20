@@ -407,6 +407,22 @@ Admin API 鉴权同样支持：
 
 非空的 `config.apiKey` 每次启动都会同步为不可删除、可轮换的系统 Key `id=0`。手动修改配置后，旧系统 Key 立即失效，新值自动启用；已有名称、描述、分组和累计统计会保留。Admin 面板新建或轮换的客户端 Key 统一以 `sk-` 开头，但请求鉴权不会对任何已存储 Key 强制检查前缀。`adminApiKey` 独立用于 Admin UI / Admin API 登录，不参与 `/v1` 业务流量鉴权。
 
+### PostgreSQL 存储
+
+设置 `KIRO_RS_DATABASE_URL`（未设置时回退 `DATABASE_URL`）即可把持久化状态改用 PostgreSQL，不再读写本地 JSON/JSONL：
+
+```bash
+KIRO_RS_DATABASE_URL='postgres://kiro:password@127.0.0.1:5432/kiro' ./kiro-rs
+```
+
+- 支持 `postgres://` / `postgresql://` URI 与 SSL（`sslmode` 等参数，内置 webpki 根证书）。
+- 启动时自动建表：`kiro_rs_state`（JSONB 状态文档）与 `kiro_rs_usage`（用量明细）。
+- 写入 PostgreSQL 的内容：完整配置、凭据、凭据统计缓存、客户端 API Key、分组、代理池、余额缓存、`cache_metering` 快照、额度告警去重状态以及请求用量日志与聚合。
+- 首次启动若库中没有配置，会生成带随机 `apiKey` / `adminApiKey` 的默认配置并打印到日志；不再生成本地 `config.json` / `credentials.json`。
+- 用量清理按 `usageLogRetentionDays` 删除 `kiro_rs_usage` 中的过期记录，启动时从数据库重建聚合。
+- `traces.db`（请求追踪）与 `costs.db`（账号成本）在启用对应功能时仍使用本地 SQLite。
+- 多个副本可共享同一个 PostgreSQL；额度告警通知实例仍请只保留一个（其余副本设置 `KIRO_RS_QUOTA_ALERT_NOTIFIER=false`）。
+
 ### 后台余额刷新
 
 启用 Admin API 后，默认在启动约 3 秒后执行首次余额刷新，随后每轮刷新完成后等待 300 秒再开始下一轮。可在 `config.json` 设置 `"balanceRefreshIntervalSecs": 1800`（30 分钟）或 `3600`（1 小时）；设为 `0` 时不创建后台任务，也不执行首次刷新。
@@ -443,7 +459,7 @@ KIRO_RS_BALANCE_REFRESH_INTERVAL_SECS=1800 ./kiro-rs
 - 单次 HTTP 超时 10 秒，网络错误、429、5xx 等最多尝试 3 次；签名等业务错误不会盲目重试。只有 HTTP 成功且飞书业务码为 0 才记为成功。失败保留档位供后续轮次重试，并展示最近结果。测试在后台发送，不消耗告警档位。
 - 请求超时或“已投递、落盘前崩溃”仍可能重复投递，不能保证 exactly-once。若持久化损坏或写入失败，停止自动发送并明确报错，不静默清空去重状态；修复存储后重启。
 
-设置、去重状态、池冷却及最近发送结果保存在凭据目录的 `quota_alerts.db`（SQLite，包含 WAL 边车文件），部署时须持久化该目录。**多副本请仅指定一个通知实例**：其它副本设置 `KIRO_RS_QUOTA_ALERT_NOTIFIER=false`（或 `0`）；默认 `true`。本实现不提供跨进程选主，不应让多个通知实例共用同一个状态文件。
+设置、去重状态、池冷却及最近发送结果保存在凭据目录的 `quota_alerts.db`（SQLite，包含 WAL 边车文件）；启用 PostgreSQL 存储时改存 `kiro_rs_state`。部署时须持久化对应存储。**多副本请仅指定一个通知实例**：其它副本设置 `KIRO_RS_QUOTA_ALERT_NOTIFIER=false`（或 `0`）；默认 `true`。本实现不提供跨进程选主，不应让多个通知实例共用同一个状态文件。
 
 Admin API（均使用现有 Admin 鉴权）：
 

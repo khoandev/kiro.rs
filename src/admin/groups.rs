@@ -58,7 +58,9 @@ impl GroupManager {
     /// 从 `groups.json` 加载（不存在时返回空管理器）
     pub fn load<P: AsRef<Path>>(path: P) -> anyhow::Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let list: Vec<Group> = if path.exists() {
+        let list: Vec<Group> = if crate::storage::is_enabled() {
+            crate::storage::load_state(crate::storage::GROUPS_KEY)?.unwrap_or_default()
+        } else if path.exists() {
             let content = std::fs::read_to_string(&path)?;
             if content.trim().is_empty() {
                 Vec::new()
@@ -81,12 +83,18 @@ impl GroupManager {
     }
 
     fn save_locked(&self, inner: &Inner) {
+        let mut list: Vec<&Group> = inner.entries.values().collect();
+        list.sort_by(|a, b| a.name.cmp(&b.name));
+        if crate::storage::is_enabled() {
+            if let Err(e) = crate::storage::save_state(crate::storage::GROUPS_KEY, &list) {
+                tracing::warn!("保存分组到 PostgreSQL 失败: {:#}", e);
+            }
+            return;
+        }
         let path = match &self.path {
             Some(p) => p,
             None => return,
         };
-        let mut list: Vec<&Group> = inner.entries.values().collect();
-        list.sort_by(|a, b| a.name.cmp(&b.name));
         match serde_json::to_string_pretty(&list) {
             Ok(json) => {
                 if let Err(e) = std::fs::write(path, json) {

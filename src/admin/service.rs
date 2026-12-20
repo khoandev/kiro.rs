@@ -3787,6 +3787,21 @@ impl AdminService {
     // ============ 余额缓存持久化 ============
 
     fn load_balance_cache_from(cache_path: &Option<PathBuf>) -> HashMap<u64, CachedBalance> {
+        if crate::storage::is_enabled() {
+            let map = match crate::storage::load_state::<HashMap<String, CachedBalance>>(
+                crate::storage::BALANCE_CACHE_KEY,
+            ) {
+                Ok(map) => map.unwrap_or_default(),
+                Err(error) => {
+                    tracing::warn!("从 PostgreSQL 加载余额缓存失败: {:#}", error);
+                    return HashMap::new();
+                }
+            };
+            return map
+                .into_iter()
+                .filter_map(|(k, v)| k.parse::<u64>().ok().map(|id| (id, v)))
+                .collect();
+        }
         let path = match cache_path {
             Some(p) => p,
             None => return HashMap::new(),
@@ -3823,15 +3838,22 @@ impl AdminService {
     }
 
     fn save_balance_cache(&self) {
-        let path = match &self.cache_path {
-            Some(p) => p,
-            None => return,
-        };
-
         // 持有锁期间完成序列化和写入，防止并发损坏
         let cache = self.balance_cache.lock();
         let map: HashMap<String, &CachedBalance> =
             cache.iter().map(|(k, v)| (k.to_string(), v)).collect();
+
+        if crate::storage::is_enabled() {
+            if let Err(e) = crate::storage::save_state(crate::storage::BALANCE_CACHE_KEY, &map) {
+                tracing::warn!("保存余额缓存到 PostgreSQL 失败: {:#}", e);
+            }
+            return;
+        }
+
+        let path = match &self.cache_path {
+            Some(p) => p,
+            None => return,
+        };
 
         match serde_json::to_string_pretty(&map) {
             Ok(json) => {

@@ -118,7 +118,9 @@ impl ClientKeyManager {
     /// 从文件加载（不存在时返回空管理器）
     pub fn load<P: AsRef<Path>>(path: P) -> anyhow::Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let entries: Vec<ClientKey> = if path.exists() {
+        let entries: Vec<ClientKey> = if crate::storage::is_enabled() {
+            crate::storage::load_state(crate::storage::CLIENT_KEYS_KEY)?.unwrap_or_default()
+        } else if path.exists() {
             let content = std::fs::read_to_string(&path)?;
             if content.trim().is_empty() {
                 Vec::new()
@@ -149,12 +151,18 @@ impl ClientKeyManager {
     }
 
     fn save_locked(&self, inner: &Inner) {
+        let mut list: Vec<&ClientKey> = inner.entries.values().collect();
+        list.sort_by_key(|k| k.id);
+        if crate::storage::is_enabled() {
+            if let Err(e) = crate::storage::save_state(crate::storage::CLIENT_KEYS_KEY, &list) {
+                tracing::warn!("保存客户端 Key 到 PostgreSQL 失败: {:#}", e);
+            }
+            return;
+        }
         let path = match &self.path {
             Some(p) => p,
             None => return,
         };
-        let mut list: Vec<&ClientKey> = inner.entries.values().collect();
-        list.sort_by_key(|k| k.id);
         match serde_json::to_string_pretty(&list) {
             Ok(json) => {
                 if let Err(e) = std::fs::write(path, json) {

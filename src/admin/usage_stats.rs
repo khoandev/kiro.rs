@@ -75,7 +75,7 @@ impl UsageRecorder {
         } else {
             dir
         };
-        if !dir.exists() {
+        if !crate::storage::is_enabled() && !dir.exists() {
             if let Err(e) = std::fs::create_dir_all(&dir) {
                 tracing::warn!("创建 usage_log 目录失败 {}: {}", dir.display(), e);
             }
@@ -97,6 +97,9 @@ impl UsageRecorder {
 
     /// 同步写入一条记录。失败仅 warn，不阻塞请求。
     pub fn record(&self, rec: &UsageRecord) {
+        if crate::storage::append_usage(rec) {
+            return;
+        }
         let line = match serde_json::to_string(rec) {
             Ok(s) => s,
             Err(e) => {
@@ -144,6 +147,18 @@ impl UsageRecorder {
 
     /// 清理超过保留期的旧文件
     pub fn cleanup_old_logs(&self) {
+        if crate::storage::is_enabled() {
+            let cutoff_ms =
+                (Utc::now() - Duration::days(self.retention_days())).timestamp_millis();
+            match crate::storage::cleanup_usage_before_ms(cutoff_ms) {
+                Ok(removed) if removed > 0 => {
+                    tracing::info!("已清理 PostgreSQL 过期用量记录: {} 条", removed);
+                }
+                Ok(_) => {}
+                Err(error) => tracing::warn!("清理 PostgreSQL 用量记录失败: {:#}", error),
+            }
+            return;
+        }
         let cutoff = Local::now().date_naive() - Duration::days(self.retention_days());
         let entries = match std::fs::read_dir(&self.dir) {
             Ok(it) => it,
@@ -381,6 +396,20 @@ impl UsageAggregator {
 
     /// 启动时从历史 JSONL 重建聚合
     pub fn rebuild_from_logs(&self, dir: &Path) {
+        if crate::storage::is_enabled() {
+            let cutoff_ms = (Utc::now() - Duration::days(RETENTION_DAYS)).timestamp_millis();
+            match crate::storage::load_usage_since_ms(cutoff_ms) {
+                Ok(records) => {
+                    let count = records.len();
+                    for rec in &records {
+                        self.ingest(rec);
+                    }
+                    tracing::info!("已从 PostgreSQL 重建用量聚合: {} 条记录", count);
+                }
+                Err(error) => tracing::warn!("从 PostgreSQL 重建用量聚合失败: {:#}", error),
+            }
+            return;
+        }
         // 兜底：空路径归一为 "."，否则 read_dir("") 会失败导致重建为 0
         let dir_buf;
         let dir = if dir.as_os_str().is_empty() {
