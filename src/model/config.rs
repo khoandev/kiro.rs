@@ -732,15 +732,6 @@ impl Config {
     /// 从文件加载配置
     pub fn load<P: AsRef<Path>>(path: P) -> anyhow::Result<Self> {
         let path = path.as_ref();
-        if crate::storage::is_enabled() {
-            let mut config = crate::storage::load_state::<Config>(crate::storage::CONFIG_KEY)?
-                .unwrap_or_default();
-            config.config_path = Some(path.to_path_buf());
-            if config.update_auto_apply_time.trim().is_empty() {
-                config.update_auto_apply_time = default_update_auto_apply_time();
-            }
-            return Ok(config);
-        }
         if !path.exists() {
             // 配置文件不存在，返回默认配置
             let mut config = Self::default();
@@ -769,11 +760,6 @@ impl Config {
 
     /// 将当前配置写回原始配置文件
     pub fn save(&self) -> anyhow::Result<()> {
-        if crate::storage::is_enabled() {
-            crate::storage::save_state(crate::storage::CONFIG_KEY, self)
-                .context("写入 PostgreSQL 配置失败")?;
-            return Ok(());
-        }
         let path = self
             .config_path
             .as_deref()

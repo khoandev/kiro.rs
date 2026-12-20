@@ -19,7 +19,6 @@ use tokio_postgres::Client;
 
 use crate::admin::usage_stats::UsageRecord;
 
-pub const CONFIG_KEY: &str = "config";
 pub const CREDENTIALS_KEY: &str = "credentials";
 pub const CREDENTIAL_STATS_KEY: &str = "credential_stats";
 pub const CLIENT_KEYS_KEY: &str = "client_api_keys";
