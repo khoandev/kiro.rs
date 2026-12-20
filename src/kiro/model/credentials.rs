@@ -805,6 +805,13 @@ impl CredentialsConfig {
     pub fn load<P: AsRef<Path>>(path: P) -> anyhow::Result<Self> {
         let path = path.as_ref();
 
+        if crate::storage::is_enabled() {
+            return Ok(crate::storage::load_state::<CredentialsConfig>(
+                crate::storage::CREDENTIALS_KEY,
+            )?
+            .unwrap_or_else(|| CredentialsConfig::Multiple(vec![])));
+        }
+
         // 文件不存在时返回空数组
         if !path.exists() {
             return Ok(CredentialsConfig::Multiple(vec![]));

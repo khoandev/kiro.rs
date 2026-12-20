@@ -56,12 +56,25 @@ struct PersistentState {
 }
 
 struct Store {
-    connection: Connection,
+    connection: Option<Connection>,
     state: PersistentState,
 }
 
 impl Store {
     fn open(path: &Path) -> Result<Self, String> {
+        if crate::storage::is_enabled() {
+            let state: PersistentState = match crate::storage::load_state(
+                crate::storage::QUOTA_ALERTS_KEY,
+            ) {
+                Ok(state) => state.unwrap_or_default(),
+                Err(error) => return Err(format!("读取额度告警状态失败：{error:#}")),
+            };
+            state.settings.validate()?;
+            return Ok(Self {
+                connection: None,
+                state,
+            });
+        }
         let connection = Connection::open(path).map_err(storage_error)?;
         connection
             .busy_timeout(Duration::from_secs(2))
@@ -85,13 +98,26 @@ impl Store {
             None => PersistentState::default(),
         };
         state.settings.validate()?;
-        Ok(Self { connection, state })
+        Ok(Self {
+            connection: Some(connection),
+            state,
+        })
     }
 
     fn save(&mut self, state: PersistentState) -> Result<(), String> {
+        if crate::storage::is_enabled() {
+            crate::storage::save_state(crate::storage::QUOTA_ALERTS_KEY, &state)
+                .map_err(|error| format!("额度告警持久化失败：{error:#}"))?;
+            self.state = state;
+            return Ok(());
+        }
+        let connection = self
+            .connection
+            .as_ref()
+            .ok_or_else(|| "额度告警连接不可用".to_string())?;
         let data =
             serde_json::to_string(&state).map_err(|_| "额度告警状态序列化失败".to_string())?;
-        self.connection
+        connection
             .execute(
                 "INSERT INTO quota_alert_state (id, data) VALUES (1, ?1)
              ON CONFLICT(id) DO UPDATE SET data = excluded.data",

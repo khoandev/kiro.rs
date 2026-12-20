@@ -543,7 +543,26 @@ impl CacheMeter {
         remote: Option<Arc<dyn RemoteCacheStore>>,
     ) -> Self {
         let mut inner = Inner::default();
-        if let Some(path) = persist_path.as_ref() {
+        if crate::storage::is_enabled() {
+            match crate::storage::load_state::<HashMap<u64, CacheEntry>>(
+                crate::storage::CACHE_METERING_KEY,
+            ) {
+                Ok(Some(entries)) => {
+                    let now = now_secs();
+                    for (k, v) in entries {
+                        if v.expires_at > now {
+                            inner.entries.insert(k, v);
+                        }
+                    }
+                    tracing::info!(
+                        "CacheMeter 重建：从 PostgreSQL 加载 {} 条有效记录",
+                        inner.entries.len()
+                    );
+                }
+                Ok(None) => {}
+                Err(error) => tracing::warn!("从 PostgreSQL 加载 CacheMeter 失败: {:#}", error),
+            }
+        } else if let Some(path) = persist_path.as_ref() {
             if let Ok(bytes) = std::fs::read(path) {
                 if let Ok(entries) = serde_json::from_slice::<HashMap<u64, CacheEntry>>(&bytes) {
                     let now = now_secs();
@@ -951,6 +970,14 @@ impl CacheMeter {
             inner.dirty = false;
             inner.entries.clone()
         };
+        if crate::storage::is_enabled() {
+            if let Err(error) =
+                crate::storage::save_state(crate::storage::CACHE_METERING_KEY, &snapshot)
+            {
+                tracing::warn!("CacheMeter 写入 PostgreSQL 失败: {:#}", error);
+            }
+            return;
+        }
         let json = match serde_json::to_vec(&snapshot) {
             Ok(b) => b,
             Err(e) => {

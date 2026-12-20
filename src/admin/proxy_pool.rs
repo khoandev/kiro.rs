@@ -172,11 +172,21 @@ fn validate_proxy_url(url: &str) -> anyhow::Result<()> {
 
 impl ProxyPoolManager {
     pub fn new(path: Option<PathBuf>, tls_backend: TlsBackend) -> Self {
-        let entries = path
-            .as_ref()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|s| serde_json::from_str::<Vec<ProxyEntry>>(&s).ok())
-            .unwrap_or_default();
+        let entries = if crate::storage::is_enabled() {
+            match crate::storage::load_state::<Vec<ProxyEntry>>(crate::storage::PROXY_POOL_KEY) {
+                Ok(Some(entries)) => entries,
+                Ok(None) => Vec::new(),
+                Err(error) => {
+                    tracing::warn!("从 PostgreSQL 加载代理池失败: {:#}", error);
+                    Vec::new()
+                }
+            }
+        } else {
+            path.as_ref()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .and_then(|s| serde_json::from_str::<Vec<ProxyEntry>>(&s).ok())
+                .unwrap_or_default()
+        };
 
         let next_id = entries.iter().map(|e| e.id).max().unwrap_or(0) + 1;
 
@@ -416,11 +426,15 @@ impl ProxyPoolManager {
     }
 
     fn persist(&self) -> anyhow::Result<()> {
+        let entries = self.entries.lock();
+        if crate::storage::is_enabled() {
+            crate::storage::save_state(crate::storage::PROXY_POOL_KEY, &*entries)?;
+            return Ok(());
+        }
         let path = match &self.path {
             Some(p) => p,
             None => return Ok(()),
         };
-        let entries = self.entries.lock();
         let json = serde_json::to_string_pretty(&*entries)?;
         std::fs::write(path, json)?;
         Ok(())

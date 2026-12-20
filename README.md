@@ -407,6 +407,22 @@ Admin API 鉴权同样支持：
 
 非空的 `config.apiKey` 每次启动都会同步为不可删除、可轮换的系统 Key `id=0`。手动修改配置后，旧系统 Key 立即失效，新值自动启用；已有名称、描述、分组和累计统计会保留。Admin 面板新建或轮换的客户端 Key 统一以 `sk-` 开头，但请求鉴权不会对任何已存储 Key 强制检查前缀。`adminApiKey` 独立用于 Admin UI / Admin API 登录，不参与 `/v1` 业务流量鉴权。
 
+### PostgreSQL 存储
+
+设置 `KIRO_RS_DATABASE_URL`（未设置时回退 `DATABASE_URL`）即可把持久化状态改用 PostgreSQL，不再读写本地 JSON/JSONL：
+
+```bash
+KIRO_RS_DATABASE_URL='postgres://kiro:password@127.0.0.1:5432/kiro' ./kiro-rs
+```
+
+- 支持 `postgres://` / `postgresql://` URI 与 SSL（`sslmode` 等参数，内置 webpki 根证书）。
+- 启动时自动建表：`kiro_rs_state`（JSONB 状态文档）与 `kiro_rs_usage`（用量明细）。
+- 写入 PostgreSQL 的内容：完整配置、凭据、凭据统计缓存、客户端 API Key、分组、代理池、余额缓存、`cache_metering` 快照、额度告警去重状态以及请求用量日志与聚合。
+- 首次启动若库中没有配置，会生成带随机 `apiKey` / `adminApiKey` 的默认配置并打印到日志；不再生成本地 `config.json` / `credentials.json`。
+- 用量清理按 `usageLogRetentionDays` 删除 `kiro_rs_usage` 中的过期记录，启动时从数据库重建聚合。
+- `traces.db`（请求追踪）与 `costs.db`（账号成本）在启用对应功能时仍使用本地 SQLite。
+- 多个副本可共享同一个 PostgreSQL；额度告警通知实例仍请只保留一个（其余副本设置 `KIRO_RS_QUOTA_ALERT_NOTIFIER=false`）。
+
 ### 后台余额刷新
 
 启用 Admin API 后，默认在启动约 3 秒后执行首次余额刷新，随后每轮刷新完成后等待 300 秒再开始下一轮。可在 `config.json` 设置 `"balanceRefreshIntervalSecs": 1800`（30 分钟）或 `3600`（1 小时）；设为 `0` 时不创建后台任务，也不执行首次刷新。

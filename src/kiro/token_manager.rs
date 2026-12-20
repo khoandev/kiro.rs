@@ -2956,6 +2956,12 @@ impl MultiTokenManager {
 
         // 序列化为 pretty JSON
         let persisted: Vec<_> = credentials.iter().chain(self.unassigned_credentials.iter()).collect();
+        if crate::storage::is_enabled() {
+            crate::storage::save_state(crate::storage::CREDENTIALS_KEY, &persisted)
+                .context("持久化凭据到 PostgreSQL 失败")?;
+            tracing::debug!("已回写凭据到 PostgreSQL");
+            return Ok(true);
+        }
         let json = serde_json::to_string_pretty(&persisted).context("序列化凭据失败")?;
 
         // 原子落盘：先写临时文件再 rename（同目录 rename 原子），避免崩溃 / 并发导致半截文件。
@@ -2995,19 +3001,27 @@ impl MultiTokenManager {
     fn try_reload_credential_from_file(&self, id: u64) -> bool {
         use crate::kiro::model::credentials::CredentialsConfig;
 
-        let path = match self.credentials_path.as_ref() {
-            Some(p) => p.clone(),
-            None => return false,
-        };
+        let file_config: CredentialsConfig = if crate::storage::is_enabled() {
+            match crate::storage::load_state::<CredentialsConfig>(crate::storage::CREDENTIALS_KEY)
+            {
+                Ok(Some(config)) => config,
+                _ => return false,
+            }
+        } else {
+            let path = match self.credentials_path.as_ref() {
+                Some(p) => p.clone(),
+                None => return false,
+            };
 
-        let content = match std::fs::read_to_string(&path) {
-            Ok(c) => c,
-            Err(_) => return false,
-        };
+            let content = match std::fs::read_to_string(&path) {
+                Ok(c) => c,
+                Err(_) => return false,
+            };
 
-        let file_config: CredentialsConfig = match serde_json::from_str(&content) {
-            Ok(c) => c,
-            Err(_) => return false,
+            match serde_json::from_str(&content) {
+                Ok(c) => c,
+                Err(_) => return false,
+            }
         };
 
         let file_creds = file_config.into_sorted_credentials();
@@ -3107,23 +3121,34 @@ impl MultiTokenManager {
         self.cache_dir().map(|d| d.join("kiro_stats.json"))
     }
 
-    /// 从磁盘加载统计数据并应用到当前条目
+    /// 从磁盘（或 PostgreSQL）加载统计数据并应用到当前条目
     fn load_stats(&self) {
-        let path = match self.stats_path() {
-            Some(p) => p,
-            None => return,
-        };
+        let stats: HashMap<String, StatsEntry> = if crate::storage::is_enabled() {
+            match crate::storage::load_state(crate::storage::CREDENTIAL_STATS_KEY) {
+                Ok(Some(stats)) => stats,
+                Ok(None) => return,
+                Err(e) => {
+                    tracing::warn!("从 PostgreSQL 加载统计缓存失败，将忽略: {:#}", e);
+                    return;
+                }
+            }
+        } else {
+            let path = match self.stats_path() {
+                Some(p) => p,
+                None => return,
+            };
 
-        let content = match std::fs::read_to_string(&path) {
-            Ok(c) => c,
-            Err(_) => return, // 首次运行时文件不存在
-        };
+            let content = match std::fs::read_to_string(&path) {
+                Ok(c) => c,
+                Err(_) => return, // 首次运行时文件不存在
+            };
 
-        let stats: HashMap<String, StatsEntry> = match serde_json::from_str(&content) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!("解析统计缓存失败，将忽略: {}", e);
-                return;
+            match serde_json::from_str(&content) {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::warn!("解析统计缓存失败，将忽略: {}", e);
+                    return;
+                }
             }
         };
 
@@ -3140,13 +3165,8 @@ impl MultiTokenManager {
         tracing::info!("已从缓存加载 {} 条统计数据", stats.len());
     }
 
-    /// 将当前统计数据持久化到磁盘
+    /// 将当前统计数据持久化到磁盘（或 PostgreSQL）
     fn save_stats(&self) {
-        let path = match self.stats_path() {
-            Some(p) => p,
-            None => return,
-        };
-
         let stats: HashMap<String, StatsEntry> = {
             let entries = self.entries.lock();
             entries
@@ -3162,6 +3182,22 @@ impl MultiTokenManager {
                     )
                 })
                 .collect()
+        };
+
+        if crate::storage::is_enabled() {
+            match crate::storage::save_state(crate::storage::CREDENTIAL_STATS_KEY, &stats) {
+                Ok(()) => {
+                    *self.last_stats_save_at.lock() = Some(Instant::now());
+                    self.stats_dirty.store(false, Ordering::Relaxed);
+                }
+                Err(e) => tracing::warn!("保存统计缓存到 PostgreSQL 失败: {:#}", e),
+            }
+            return;
+        }
+
+        let path = match self.stats_path() {
+            Some(p) => p,
+            None => return,
         };
 
         match serde_json::to_string_pretty(&stats) {

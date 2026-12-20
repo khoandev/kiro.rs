@@ -6,6 +6,7 @@ mod http_client;
 mod image_resize;
 mod kiro;
 mod model;
+mod storage;
 pub mod token;
 
 #[cfg(test)]
@@ -57,8 +58,21 @@ async fn main() {
         return;
     }
 
-    // 文件不存在时自动初始化（Docker 首次部署友好）
-    ensure_config_files(&config_path, &credentials_path);
+    // 启用 PostgreSQL 时不再读写 JSON 配置文件；首次启动在库中生成默认配置/空凭据。
+    let storage_enabled = storage::init_from_env().unwrap_or_else(|error| {
+        tracing::error!("初始化 PostgreSQL 存储失败: {error:#}");
+        std::process::exit(1);
+    });
+    if storage_enabled {
+        tracing::info!("PostgreSQL 存储已启用，配置、凭据、用量与统计持久化到数据库");
+        if let Err(error) = ensure_database_state() {
+            tracing::error!("初始化 PostgreSQL 默认状态失败: {error:#}");
+            std::process::exit(1);
+        }
+    } else {
+        // 文件不存在时自动初始化（Docker 首次部署友好）
+        ensure_config_files(&config_path, &credentials_path);
+    }
 
     // 加载配置
     let config = Config::load(&config_path).unwrap_or_else(|e| {
@@ -617,6 +631,31 @@ fn ensure_config_files(config_path: &str, credentials_path: &str) {
             );
         }
     }
+}
+
+/// 在 PostgreSQL 模式下写入默认配置与空凭据（仅在对应状态不存在时）。
+fn ensure_database_state() -> anyhow::Result<()> {
+    if storage::load_state::<serde_json::Value>(storage::CONFIG_KEY)?.is_none() {
+        let api_key = format!("sk-kiro-rs-{}", random_token(24));
+        let admin_api_key = format!("sk-admin-{}", random_token(24));
+        let default = serde_json::json!({
+            "host": "0.0.0.0",
+            "port": 8990,
+            "apiKey": api_key,
+            "adminApiKey": admin_api_key,
+            "region": "us-east-1",
+            "tlsBackend": "rustls",
+            "defaultEndpoint": "ide"
+        });
+        storage::save_state(storage::CONFIG_KEY, &default)?;
+        tracing::info!("已在 PostgreSQL 生成默认配置");
+        tracing::info!("  apiKey      = {}（每次启动时同步为系统 Key）", api_key);
+        tracing::info!("  adminApiKey = {}（管理面板登录密钥）", admin_api_key);
+    }
+    if storage::load_state::<serde_json::Value>(storage::CREDENTIALS_KEY)?.is_none() {
+        storage::save_state(storage::CREDENTIALS_KEY, &serde_json::json!([]))?;
+    }
+    Ok(())
 }
 
 /// 生成一段长度为 `len` 的字母数字随机字符串，用于默认 API Key
