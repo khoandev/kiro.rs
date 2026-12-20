@@ -242,6 +242,7 @@ fn worker_main(uri: &str, rx: mpsc::Receiver<Command>, ready: SyncSender<Result<
 }
 
 async fn connect_client(uri: &str) -> Result<Client> {
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let tls = tokio_postgres_rustls::MakeRustlsConnect::with_webpki_roots();
     let (client, connection) = tokio_postgres::connect(uri, tls)

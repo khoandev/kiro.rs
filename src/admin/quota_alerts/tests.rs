@@ -561,6 +561,8 @@ fn corrupt_state_is_not_silently_reset() {
         let store = Store::open(&path).unwrap();
         store
             .connection
+            .as_ref()
+            .expect("sqlite storage")
             .execute(
                 "INSERT INTO quota_alert_state VALUES (1, 'invalid json')",
                 [],
@@ -585,6 +587,8 @@ async fn failed_persistence_stops_automatic_delivery_and_keeps_memory_dedup() {
         .lock()
         .store
         .connection
+        .as_ref()
+        .expect("sqlite storage")
         .execute_batch("PRAGMA query_only = ON;")
         .unwrap();
     let now = chrono::Utc::now().timestamp();
@@ -607,6 +611,8 @@ async fn configuration_write_failure_does_not_change_live_settings_or_channel() 
         .lock()
         .store
         .connection
+        .as_ref()
+        .expect("sqlite storage")
         .execute_batch("PRAGMA query_only = ON;")
         .unwrap();
     let mut updated = AlertSettings::default();
