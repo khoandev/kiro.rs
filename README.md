@@ -127,6 +127,12 @@ docker compose logs --tail=200 kiro-rs
 KIRO_RS_IMAGE=zyphrzero/kiro-rs:0.7.3 docker compose up -d
 ```
 
+GHCR 镜像提供 `linux/amd64` 与 `linux/arm64` 多架构 manifest（`main` / `master` 均发布 `:latest`）：
+
+```bash
+docker pull ghcr.io/khoandev/kiro.rs:latest
+```
+
 ### 下载二进制
 
 正式版本会在 [GitHub Release](https://github.com/ZyphrZero/kiro.rs/releases/latest) 中发布以下平台产物：
