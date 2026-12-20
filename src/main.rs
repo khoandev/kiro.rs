@@ -59,17 +59,15 @@ async fn main() {
         return;
     }
 
-    // 启用 PostgreSQL 时不再读写 JSON 配置文件；首次启动在库中生成默认配置/空凭据。
+    // `config.json` 始终保留文件配置；启用 PostgreSQL 后其余状态优先写入数据库。
     let storage_enabled = storage::init_from_env().unwrap_or_else(|error| {
         tracing::error!("初始化 PostgreSQL 存储失败: {error:#}");
         std::process::exit(1);
     });
     if storage_enabled {
-        tracing::info!("PostgreSQL 存储已启用，配置、凭据、用量与统计持久化到数据库");
-        if let Err(error) = ensure_database_state(
-            std::path::Path::new(&config_path),
-            std::path::Path::new(&credentials_path),
-        ) {
+        tracing::info!("PostgreSQL 存储已启用，凭据、用量与统计持久化到数据库（配置仍使用 config.json）");
+        ensure_config_file(&config_path);
+        if let Err(error) = ensure_database_state(std::path::Path::new(&credentials_path)) {
             tracing::error!("初始化 PostgreSQL 状态失败: {error:#}");
             std::process::exit(1);
         }
@@ -574,97 +572,76 @@ fn merge_environment_api_key(credentials: &mut Vec<KiroCredentials>, api_key: St
     });
 }
 
-/// 文件不存在时初始化配置/凭证文件
-///
-/// - `config.json`：写入带随机 `apiKey`（每次启动同步为系统 Key）/ `adminApiKey`（管理面板登录密钥）
-///   的最小默认配置；`host` 设为 `0.0.0.0` 以适配容器场景，端口/默认端点等其余字段沿用代码默认值。
-/// - `credentials.json`：写入空数组 `[]`，便于后续通过 Admin UI 添加凭据。
-///
-/// 任一步失败都仅打印警告，不中断启动；后续 `Config::load` / `CredentialsConfig::load`
-/// 仍会按既有逻辑处理（失败再退出）。
-fn ensure_config_files(config_path: &str, credentials_path: &str) {
+/// 文件不存在时初始化 `config.json`：写入带随机 `apiKey`（每次启动同步为系统 Key）/
+/// `adminApiKey`（管理面板登录密钥）的最小默认配置；`host` 设为 `0.0.0.0` 以适配容器场景，
+/// 端口/默认端点等其余字段沿用代码默认值。失败仅打印警告，不中断启动。
+fn ensure_config_file(config_path: &str) {
     let config_p = std::path::Path::new(config_path);
-    if !config_p.exists() {
-        if let Some(parent) = config_p.parent() {
-            if !parent.as_os_str().is_empty() {
-                if let Err(e) = std::fs::create_dir_all(parent) {
-                    tracing::warn!("创建配置目录失败 {}: {}", parent.display(), e);
-                }
+    if config_p.exists() {
+        return;
+    }
+    if let Some(parent) = config_p.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                tracing::warn!("创建配置目录失败 {}: {}", parent.display(), e);
             }
-        }
-        let api_key = format!("sk-kiro-rs-{}", random_token(24));
-        let admin_api_key = format!("sk-admin-{}", random_token(24));
-        let default = serde_json::json!({
-            "host": "0.0.0.0",
-            "port": 8990,
-            "apiKey": api_key,
-            "adminApiKey": admin_api_key,
-            "region": "us-east-1",
-            "tlsBackend": "rustls",
-            "defaultEndpoint": "ide"
-        });
-        match serde_json::to_string_pretty(&default)
-            .map_err(anyhow::Error::from)
-            .and_then(|s| std::fs::write(config_p, s).map_err(anyhow::Error::from))
-        {
-            Ok(_) => {
-                tracing::info!("已生成默认配置: {}", config_p.display());
-                tracing::info!("  apiKey      = {}（每次启动时同步为系统 Key）", api_key);
-                tracing::info!("  adminApiKey = {}（管理面板登录密钥）", admin_api_key);
-                tracing::info!("请妥善保存上述密钥，可在配置文件中修改");
-            }
-            Err(e) => tracing::warn!("写入默认配置失败 {}: {}", config_p.display(), e),
         }
     }
-
-    let cred_p = std::path::Path::new(credentials_path);
-    if !cred_p.exists() {
-        if let Some(parent) = cred_p.parent() {
-            if !parent.as_os_str().is_empty() {
-                if let Err(e) = std::fs::create_dir_all(parent) {
-                    tracing::warn!("创建凭证目录失败 {}: {}", parent.display(), e);
-                }
-            }
+    let api_key = format!("sk-kiro-rs-{}", random_token(24));
+    let admin_api_key = format!("sk-admin-{}", random_token(24));
+    let default = serde_json::json!({
+        "host": "0.0.0.0",
+        "port": 8990,
+        "apiKey": api_key,
+        "adminApiKey": admin_api_key,
+        "region": "us-east-1",
+        "tlsBackend": "rustls",
+        "defaultEndpoint": "ide"
+    });
+    match serde_json::to_string_pretty(&default)
+        .map_err(anyhow::Error::from)
+        .and_then(|s| std::fs::write(config_p, s).map_err(anyhow::Error::from))
+    {
+        Ok(_) => {
+            tracing::info!("已生成默认配置: {}", config_p.display());
+            tracing::info!("  apiKey      = {}（每次启动时同步为系统 Key）", api_key);
+            tracing::info!("  adminApiKey = {}（管理面板登录密钥）", admin_api_key);
+            tracing::info!("请妥善保存上述密钥，可在配置文件中修改");
         }
-        if let Err(e) = std::fs::write(cred_p, "[]\n") {
-            tracing::warn!("写入空凭证文件失败 {}: {}", cred_p.display(), e);
-        } else {
-            tracing::info!(
-                "已生成空凭证文件: {}（可通过 Admin UI 添加凭据）",
-                cred_p.display()
-            );
-        }
+        Err(e) => tracing::warn!("写入默认配置失败 {}: {}", config_p.display(), e),
     }
 }
 
-/// 在 PostgreSQL 模式下初始化配置与凭据（仅在对应状态不存在时）。
-/// 如果本地已有 `config.json` / `credentials.json`，首次启用 PostgreSQL 时自动导入。
-fn ensure_database_state(
-    config_path: &std::path::Path,
-    credentials_path: &std::path::Path,
-) -> anyhow::Result<()> {
-    if storage::load_state::<serde_json::Value>(storage::CONFIG_KEY)?.is_none() {
-        if let Some(config) = load_state_file::<Config>(config_path)? {
-            storage::save_state(storage::CONFIG_KEY, &config)?;
-            tracing::info!("已从 {} 导入配置到 PostgreSQL", config_path.display());
-        } else {
-            let api_key = format!("sk-kiro-rs-{}", random_token(24));
-            let admin_api_key = format!("sk-admin-{}", random_token(24));
-            let default = serde_json::json!({
-                "host": "0.0.0.0",
-                "port": 8990,
-                "apiKey": api_key,
-                "adminApiKey": admin_api_key,
-                "region": "us-east-1",
-                "tlsBackend": "rustls",
-                "defaultEndpoint": "ide"
-            });
-            storage::save_state(storage::CONFIG_KEY, &default)?;
-            tracing::info!("已在 PostgreSQL 生成默认配置");
-            tracing::info!("  apiKey      = {}（每次启动时同步为系统 Key）", api_key);
-            tracing::info!("  adminApiKey = {}（管理面板登录密钥）", admin_api_key);
+fn ensure_credentials_file(credentials_path: &str) {
+    let cred_p = std::path::Path::new(credentials_path);
+    if cred_p.exists() {
+        return;
+    }
+    if let Some(parent) = cred_p.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                tracing::warn!("创建凭证目录失败 {}: {}", parent.display(), e);
+            }
         }
     }
+    if let Err(e) = std::fs::write(cred_p, "[]\n") {
+        tracing::warn!("写入空凭证文件失败 {}: {}", cred_p.display(), e);
+    } else {
+        tracing::info!(
+            "已生成空凭证文件: {}（可通过 Admin UI 添加凭据）",
+            cred_p.display()
+        );
+    }
+}
+
+fn ensure_config_files(config_path: &str, credentials_path: &str) {
+    ensure_config_file(config_path);
+    ensure_credentials_file(credentials_path);
+}
+
+/// 在 PostgreSQL 模式下初始化凭据状态（仅在数据库不存在时）。
+/// 如果本地已有 `credentials.json`，首次启用 PostgreSQL 时自动导入。
+fn ensure_database_state(credentials_path: &std::path::Path) -> anyhow::Result<()> {
     if storage::load_state::<serde_json::Value>(storage::CREDENTIALS_KEY)?.is_none() {
         if let Some(credentials) = load_state_file::<CredentialsConfig>(credentials_path)? {
             storage::save_state(storage::CREDENTIALS_KEY, &credentials)?;
@@ -708,21 +685,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn load_state_file_imports_existing_config_and_credentials() {
+    fn load_state_file_imports_existing_credentials() {
         let suffix = fastrand::u64(..);
-        let config_path = std::env::temp_dir().join(format!("kiro-rs-config-{suffix}.json"));
-        std::fs::write(
-            &config_path,
-            r#"{"apiKey":"sk-file-key","host":"0.0.0.0","port":8990}"#,
-        )
-        .unwrap();
-        let config = load_state_file::<Config>(&config_path)
-            .unwrap()
-            .expect("config imported");
-        assert_eq!(config.api_key.as_deref(), Some("sk-file-key"));
-        assert_eq!(config.port, 8990);
-        std::fs::remove_file(&config_path).unwrap();
-
         let credentials_path = std::env::temp_dir()
             .join(format!("kiro-rs-credentials-{suffix}.json"));
         std::fs::write(&credentials_path, "[]").unwrap();
@@ -733,9 +697,11 @@ mod tests {
         std::fs::remove_file(&credentials_path).unwrap();
 
         assert!(
-            load_state_file::<Config>(&std::env::temp_dir().join(format!("missing-{suffix}.json")))
-                .unwrap()
-                .is_none()
+            load_state_file::<CredentialsConfig>(
+                &std::env::temp_dir().join(format!("missing-{suffix}.json"))
+            )
+            .unwrap()
+            .is_none()
         );
     }
 }

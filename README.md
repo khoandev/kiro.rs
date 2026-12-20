@@ -415,7 +415,7 @@ Admin API 鉴权同样支持：
 
 ### PostgreSQL 存储
 
-设置 `KIRO_RS_DATABASE_URL`（未设置时回退 `DATABASE_URL`）即可把持久化状态改用 PostgreSQL，不再读写本地 JSON/JSONL：
+设置 `KIRO_RS_DATABASE_URL`（未设置时回退 `DATABASE_URL`）即可把除 `config.json` 外的持久化状态改用 PostgreSQL，不再读写对应本地 JSON/JSONL（`config.json` 始终从本地文件读取并保存）：
 
 ```bash
 KIRO_RS_DATABASE_URL='postgres://kiro:password@127.0.0.1:5432/kiro' ./kiro-rs
@@ -423,8 +423,9 @@ KIRO_RS_DATABASE_URL='postgres://kiro:password@127.0.0.1:5432/kiro' ./kiro-rs
 
 - 支持 `postgres://` / `postgresql://` URI 与 SSL（`sslmode` 等参数，内置 webpki 根证书）。
 - 启动时自动建表：`kiro_rs_state`（JSONB 状态文档）与 `kiro_rs_usage`（用量明细）。
-- 写入 PostgreSQL 的内容：完整配置、凭据、凭据统计缓存、客户端 API Key、分组、代理池、余额缓存、`cache_metering` 快照、额度告警去重状态以及请求用量日志与聚合。
-- 首次启动若库中没有配置/凭据：已有本地 `config.json` / `credentials.json` 时自动导入 PostgreSQL；文件不存在时才生成带随机 `apiKey` / `adminApiKey` 的默认配置并打印到日志。之后以数据库为准，不再读写本地 JSON。
+- 写入 PostgreSQL 的内容：凭据、凭据统计缓存、客户端 API Key、分组、代理池、余额缓存、`cache_metering` 快照、额度告警去重状态以及请求用量日志与聚合。
+- `config.json` 始终保留文件配置：即使启用 PostgreSQL，仍读取 `--config` 指定的 `config.json`（缺省自动生成），修改配置后重启生效。
+- 首次启动若库中没有凭据：已有本地 `credentials.json` 时自动导入 PostgreSQL；文件不存在时创建空凭据状态。之后凭据等其他状态以数据库为准，不再读写对应本地 JSON。
 - 用量清理按 `usageLogRetentionDays` 删除 `kiro_rs_usage` 中的过期记录，启动时从数据库重建聚合。
 - `traces.db`（请求追踪）与 `costs.db`（账号成本）在启用对应功能时仍使用本地 SQLite。
 - 多个副本可共享同一个 PostgreSQL；额度告警通知实例仍请只保留一个（其余副本设置 `KIRO_RS_QUOTA_ALERT_NOTIFIER=false`）。
