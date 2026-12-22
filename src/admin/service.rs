@@ -730,11 +730,12 @@ impl AdminService {
             quota_alerts: Err("额度告警服务尚未初始化".into()),
         };
 
-        // 后台任务：每 5 分钟清理过期的登录会话，防止内存泄漏
-        {
+        // 后台任务：每 5 分钟清理过期的登录会话，防止内存泄漏。
+        // 同步构造场景（例如测试）可能没有 Tokio 运行时，此时跳过该任务。
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let idc = Arc::clone(&svc.idc_sessions);
             let social = Arc::clone(&svc.social_sessions);
-            tokio::spawn(async move {
+            handle.spawn(async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
                 loop {
                     interval.tick().await;
