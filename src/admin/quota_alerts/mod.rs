@@ -26,8 +26,9 @@ use super::{AdminState, error::AdminServiceError};
 use delivery::FeishuChannel;
 use model::{AccountUsage, PoolOverview};
 pub use model::{
-    AlertSettings, BalanceRound, BalanceSample, UNKNOWN_CYCLE_QUOTA_EXCEEDED_MAX_SECS,
-    parse_quota_exceeded_timestamp, quota_exceeded_episode, valid_reset_timestamp,
+    AlertSettings, BalanceRound, BalanceSample, LEGACY_QUOTA_EXCEEDED_EPISODE,
+    UNKNOWN_CYCLE_QUOTA_EXCEEDED_MAX_SECS, parse_quota_exceeded_timestamp,
+    quota_exceeded_episode, valid_reset_timestamp,
 };
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -253,19 +254,15 @@ impl QuotaAlerts {
     ) -> PoolOverview {
         let accounts = self
             .manager
-            .snapshot()
-            .entries
+            .quota_overview_snapshot()
             .into_iter()
             .filter_map(|entry| {
-                let episode = if entry.disabled {
-                    let episode = quota_exceeded_episode(&entry)?;
-                    if quota_exceeded_cycle_ended(&episode, entry.id, round, now) {
+                let episode = entry.episode;
+                if let Some(episode) = episode.as_deref() {
+                    if quota_exceeded_cycle_ended(episode, entry.id, round, now) {
                         return None;
                     }
-                    Some(episode)
-                } else {
-                    None
-                };
+                }
                 Some(AccountUsage::from_sample(
                     entry.id,
                     entry
@@ -395,6 +392,10 @@ impl QuotaAlerts {
             }
             (runtime.store.state.settings.clone(), runtime.revision)
         };
+        if !settings.account.enabled && !settings.pool.enabled {
+            // 两种告警模式都关闭时没有任何候选接收者，跳过池概览构建。
+            return Ok(());
+        }
         let now = chrono::Utc::now().timestamp();
         let overview = self.overview(Some(round), &settings, now);
         let candidates = {
