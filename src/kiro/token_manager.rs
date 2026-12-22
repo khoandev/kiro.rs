@@ -1568,6 +1568,36 @@ fn group_matches(cred_groups: &[String], group: Option<&str>) -> bool {
     }
 }
 
+/// 判断两个凭据是否指向同一个上游账号。
+///
+/// 同一账号可能因历史导入存在多条记录。额度耗尽按账号生效，必须一并禁用，
+/// 避免重复条目继续被调度并反复触发 402。
+fn same_upstream_account(a: &KiroCredentials, b: &KiroCredentials) -> bool {
+    let same_token = |left: Option<&str>, right: Option<&str>| {
+        matches!((left.filter(|v| !v.is_empty()), right.filter(|v| !v.is_empty())), (Some(x), Some(y)) if x == y)
+    };
+    if same_token(a.kiro_api_key.as_deref(), b.kiro_api_key.as_deref()) {
+        return true;
+    }
+    if same_token(a.refresh_token.as_deref(), b.refresh_token.as_deref()) {
+        return true;
+    }
+    match (
+        a.email.as_deref().map(str::trim).filter(|v| !v.is_empty()),
+        b.email.as_deref().map(str::trim).filter(|v| !v.is_empty()),
+    ) {
+        (Some(x), Some(y)) => {
+            // 同一邮箱在不同身份提供商下可能是不同上游账号；只有明确冲突时才排除
+            let providers_compatible = match (a.provider.as_deref(), b.provider.as_deref()) {
+                (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
+                _ => true,
+            };
+            providers_compatible && x.eq_ignore_ascii_case(y)
+        }
+        _ => false,
+    }
+}
+
 /// 计算用于 `min_by_key` 的优先级排序键
 ///
 /// 当 invert 为 false 时返回 priority 原值（数值越小越优先）；为 true 时返回
@@ -2204,6 +2234,19 @@ impl MultiTokenManager {
             .iter()
             .filter(|e| !e.disabled && !e.throttled_until.map(|t| t > now).unwrap_or(false))
             .count()
+    }
+
+    /// 指定凭据当前是否处于启用状态
+    pub fn is_credential_enabled(&self, id: u64) -> bool {
+        self.entries
+            .lock()
+            .iter()
+            .any(|entry| entry.id == id && !entry.disabled)
+    }
+
+    /// 当前选中的凭据 ID
+    pub fn current_credential_id(&self) -> u64 {
+        *self.current_id.lock()
     }
 
     fn entry_available_for_request(
@@ -3645,25 +3688,37 @@ impl MultiTokenManager {
             let Some(entry_index) = entries.iter().position(|entry| entry.id == id) else {
                 return self.has_available_for_request(&entries, model, group);
             };
+            let target_credentials = entries[entry_index].credentials.clone();
+            let now = Utc::now();
+            let mut newly_disabled = Vec::new();
 
-            if entries[entry_index].disabled {
+            for entry in entries.iter_mut() {
+                let is_target = entry.id == id;
+                if !is_target && !same_upstream_account(&entry.credentials, &target_credentials) {
+                    continue;
+                }
+                if entry.disabled {
+                    continue;
+                }
+                entry.disabled = true;
+                entry.disabled_reason = Some(DisabledReason::QuotaExceeded);
+                entry.quota_exceeded_at = Some(now);
+                entry.last_used_at = Some(now.to_rfc3339());
+                entry.clear_self_heal_streak();
+                // 设为阈值，便于在管理面板中直观看到该凭据已不可用
+                entry.failure_count = MAX_FAILURES_PER_CREDENTIAL;
+                entry.total_failure_count += 1;
+                newly_disabled.push(entry.id);
+            }
+
+            if newly_disabled.is_empty() {
                 return self.has_available_for_request(&entries, model, group);
             }
 
-            let now = Utc::now();
-            let entry = &mut entries[entry_index];
-            entry.disabled = true;
-            entry.disabled_reason = Some(DisabledReason::QuotaExceeded);
-            entry.quota_exceeded_at = Some(now);
-            entry.last_used_at = Some(now.to_rfc3339());
-            entry.clear_self_heal_streak();
-            // 设为阈值，便于在管理面板中直观看到该凭据已不可用
-            entry.failure_count = MAX_FAILURES_PER_CREDENTIAL;
-            entry.total_failure_count += 1;
-
             tracing::error!(
-                "凭据 #{} 额度已用尽（MONTHLY_REQUEST_COUNT 或 OVERAGE_REQUEST_LIMIT_EXCEEDED），已被禁用",
-                id
+                "凭据 #{} 额度已用尽（MONTHLY_REQUEST_COUNT 或 OVERAGE_REQUEST_LIMIT_EXCEEDED），已禁用凭据 {:?}",
+                id,
+                newly_disabled
             );
 
             if let Some(next) = entries
@@ -4137,26 +4192,38 @@ impl MultiTokenManager {
         Ok(())
     }
 
-    /// 以"额度已用尽"为原因禁用凭据（Admin 一键超额功能）
+    /// 以"额度已用尽"为原因禁用凭据（Admin 一键超额 / 余额自动禁用）
     ///
     /// 与手动禁用不同，原因记录为 `QuotaExceeded`，便于自愈逻辑识别。
+    /// 同一上游账号的重复凭据会一并禁用。
     pub fn disable_quota_exceeded(&self, id: u64) -> anyhow::Result<()> {
         {
             let mut entries = self.entries.lock();
-            let entry = entries
-                .iter_mut()
+            let target_credentials = entries
+                .iter()
                 .find(|e| e.id == id)
+                .map(|e| e.credentials.clone())
                 .ok_or_else(|| anyhow::anyhow!("凭据不存在: {}", id))?;
-            let already_quota_exceeded =
-                entry.disabled && entry.disabled_reason == Some(DisabledReason::QuotaExceeded);
-            entry.disabled = true;
-            entry.disabled_reason = Some(DisabledReason::QuotaExceeded);
-            if already_quota_exceeded {
-                entry.quota_exceeded_at.get_or_insert_with(Utc::now);
-            } else {
-                entry.quota_exceeded_at = Some(Utc::now());
+            let now = Utc::now();
+            for entry in entries.iter_mut() {
+                let is_target = entry.id == id;
+                if !is_target
+                    && (entry.disabled
+                        || !same_upstream_account(&entry.credentials, &target_credentials))
+                {
+                    continue;
+                }
+                let already_quota_exceeded =
+                    entry.disabled && entry.disabled_reason == Some(DisabledReason::QuotaExceeded);
+                entry.disabled = true;
+                entry.disabled_reason = Some(DisabledReason::QuotaExceeded);
+                if already_quota_exceeded {
+                    entry.quota_exceeded_at.get_or_insert(now);
+                } else {
+                    entry.quota_exceeded_at = Some(now);
+                }
+                entry.clear_self_heal_streak();
             }
-            entry.clear_self_heal_streak();
         }
         self.persist_credentials()?;
         Ok(())
@@ -8024,6 +8091,42 @@ mod tests {
 
         // 再禁用第二个后，无可用凭据
         assert!(!manager.report_quota_exhausted(2));
+        assert_eq!(manager.available_count(), 0);
+    }
+
+    #[test]
+    fn test_multi_token_manager_quota_exhausted_disables_duplicate_account_entries() {
+        let config = Config::default();
+        let account_a = KiroCredentials {
+            email: Some("a@example.com".to_string()),
+            refresh_token: Some("refresh-a".to_string()),
+            ..Default::default()
+        };
+        let duplicate_a = KiroCredentials {
+            email: Some("A@Example.com".to_string()),
+            ..Default::default()
+        };
+        let account_b = KiroCredentials {
+            email: Some("b@example.com".to_string()),
+            refresh_token: Some("refresh-b".to_string()),
+            ..Default::default()
+        };
+        let manager = MultiTokenManager::new(
+            config,
+            vec![account_a, duplicate_a, account_b],
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(manager.available_count(), 3);
+        assert!(manager.report_quota_exhausted(1));
+        assert_eq!(manager.available_count(), 1);
+        assert!(!manager.is_credential_enabled(2));
+        assert!(manager.is_credential_enabled(3));
+
+        assert!(!manager.report_quota_exhausted(3));
         assert_eq!(manager.available_count(), 0);
     }
 

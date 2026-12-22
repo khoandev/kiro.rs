@@ -1448,6 +1448,36 @@ impl AdminService {
             .map_err(|e| self.classify_error(e, id.unwrap_or(0)))
     }
 
+    /// 余额查询结果是否表明该凭据在本周期内已耗尽额度。
+    ///
+    /// - `usage_limit <= 0` 视为上游未提供有效额度，不能据此判定耗尽；
+    /// - 已开启超额的账号即使超出订阅额度仍可继续使用，不自动禁用。
+    fn balance_quota_exhausted(balance: &BalanceResponse) -> bool {
+        balance.usage_limit > 0.0
+            && balance.overage_enabled != Some(true)
+            && (balance.remaining <= 0.0 || balance.usage_percentage >= 100.0)
+    }
+
+    /// 余额确认额度耗尽后自动禁用该凭据（含同账号重复凭据），返回本次是否新禁用。
+    fn auto_disable_quota_exceeded(&self, id: u64) -> bool {
+        if !self.token_manager.is_credential_enabled(id) {
+            return false;
+        }
+        if let Err(error) = self.token_manager.disable_quota_exceeded(id) {
+            tracing::warn!(credential_id = id, %error, "自动禁用额度耗尽凭据失败");
+            return false;
+        }
+        let current_id = self.token_manager.current_credential_id();
+        if !self.token_manager.is_credential_enabled(current_id) {
+            let _ = self.token_manager.switch_to_next();
+        }
+        tracing::warn!(
+            credential_id = id,
+            "余额查询确认额度已耗尽，凭据已自动禁用并从调度移除"
+        );
+        true
+    }
+
     /// 获取凭据余额（带缓存）
     pub async fn get_balance(&self, id: u64) -> Result<BalanceResponse, AdminServiceError> {
         // 先查缓存
@@ -1465,6 +1495,8 @@ impl AdminService {
         // 缓存未命中或已过期，从上游获取
         let pre_episode = self.current_quota_exceeded_episode(id);
         let (balance, valid_until) = self.fetch_balance(id).await?;
+        let auto_disabled = Self::balance_quota_exhausted(&balance)
+            && self.auto_disable_quota_exceeded(id);
         let post_episode = self.current_quota_exceeded_episode(id);
 
         // 更新缓存：若查询前后凭据始终处于同一 QuotaExceeded 周期且未跨过重置点，保留/标记禁用后确认快照
@@ -1472,8 +1504,12 @@ impl AdminService {
             let now_ts = Utc::now().timestamp() as f64;
             let mut cache = self.balance_cache.lock();
             let previous = cache.get(&id);
-            let same_episode = pre_episode
-                .filter(|episode| post_episode.as_ref() == Some(episode));
+            let same_episode = if auto_disabled {
+                post_episode.clone()
+            } else {
+                pre_episode
+                    .filter(|episode| post_episode.as_ref() == Some(episode))
+            };
             let confirmed_quota_exceeded_episode = same_episode.as_ref().and_then(|episode| {
                 let reset_due =
                     quota_reset_is_due(valid_reset_timestamp(balance.next_reset_at), now_ts);
@@ -1936,9 +1972,21 @@ impl AdminService {
                 continue;
             }
 
+            // 同一轮刷新中，同账号重复凭据可能已因额度耗尽被一并禁用
+            if !self.token_manager.is_credential_enabled(entry.id) {
+                continue;
+            }
+
             match self.fetch_balance(entry.id).await {
                 Ok((balance, valid_until)) => {
                     let queried_i64 = Utc::now().timestamp();
+                    let auto_disabled = Self::balance_quota_exhausted(&balance)
+                        && self.auto_disable_quota_exceeded(entry.id);
+                    let confirmed_episode = if auto_disabled {
+                        self.current_quota_exceeded_episode(entry.id)
+                    } else {
+                        None
+                    };
                     alert_round.balances.insert(
                         entry.id,
                         BalanceSample {
@@ -1946,7 +1994,7 @@ impl AdminService {
                             balance: Some(balance.clone()),
                             valid_until,
                             invalid_quota: false,
-                            confirmed_quota_exceeded_at: None,
+                            confirmed_quota_exceeded_at: confirmed_episode.clone(),
                         },
                     );
                     {
@@ -1957,7 +2005,7 @@ impl AdminService {
                                 cached_at: queried_i64 as f64,
                                 data: balance,
                                 valid_until,
-                                confirmed_quota_exceeded_episode: None,
+                                confirmed_quota_exceeded_episode: confirmed_episode,
                                 retired_quota_exceeded_episode: None,
                             },
                         );
@@ -5261,6 +5309,71 @@ fn classify_rate_limit(error: &anyhow::Error) -> Option<AdminServiceError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn balance_quota_exhausted_ignores_overage_and_missing_limit() {
+        let mut balance = BalanceResponse {
+            id: 1,
+            subscription_title: None,
+            current_usage: 100.0,
+            usage_limit: 100.0,
+            remaining: 0.0,
+            usage_percentage: 100.0,
+            next_reset_at: Some(2000.0),
+            overage_enabled: None,
+            overage_capable: Some(false),
+            overage_capability_raw: None,
+        };
+        assert!(AdminService::balance_quota_exhausted(&balance));
+
+        balance.overage_enabled = Some(true);
+        assert!(!AdminService::balance_quota_exhausted(&balance));
+
+        balance.overage_enabled = None;
+        balance.usage_limit = 0.0;
+        assert!(!AdminService::balance_quota_exhausted(&balance));
+
+        balance.usage_limit = 100.0;
+        balance.remaining = 10.0;
+        balance.usage_percentage = 90.0;
+        assert!(!AdminService::balance_quota_exhausted(&balance));
+    }
+
+    #[test]
+    fn auto_disable_quota_exceeded_disables_duplicate_account_entries() {
+        let first = KiroCredentials {
+            id: Some(1),
+            email: Some("same@example.com".to_string()),
+            ..Default::default()
+        };
+        let duplicate = KiroCredentials {
+            id: Some(2),
+            email: Some("SAME@example.com".to_string()),
+            ..Default::default()
+        };
+        let other = KiroCredentials {
+            id: Some(3),
+            email: Some("other@example.com".to_string()),
+            ..Default::default()
+        };
+        let manager = Arc::new(
+            MultiTokenManager::new(
+                Config::default(),
+                vec![first, duplicate, other],
+                None,
+                None,
+                false,
+            )
+            .unwrap(),
+        );
+        let service = AdminService::new(manager.clone(), Vec::new());
+
+        assert!(service.auto_disable_quota_exceeded(1));
+        assert!(!manager.is_credential_enabled(1));
+        assert!(!manager.is_credential_enabled(2));
+        assert!(manager.is_credential_enabled(3));
+        assert!(!service.auto_disable_quota_exceeded(2));
+    }
 
     #[test]
     fn quota_recovery_probe_waits_for_upstream_reset_time() {
