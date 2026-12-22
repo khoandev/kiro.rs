@@ -1207,6 +1207,14 @@ impl CredentialEntry {
         self.self_heal_model = None;
     }
 
+    /// 清空禁用后不再适用的临时分配状态（限流冷却与 RPM 滑动窗口）
+    fn clear_transient_allocation_state(&mut self) {
+        self.throttled_until = None;
+        self.account_throttle_hits = 0;
+        self.account_throttle_window_start = None;
+        self.rpm_window.clear();
+    }
+
     fn credentials_snapshot(&self) -> KiroCredentials {
         let mut credentials = self.credentials.clone();
         credentials.canonicalize_auth_method();
@@ -1267,6 +1275,22 @@ pub struct ProxyRotationUpdate {
     pub target: Option<String>,
     pub generation: u64,
     pub global_generation: u64,
+}
+
+/// 旧版本持久化凭据缺少 `quotaExceededAt` 字段时的兼容占位标识。
+pub const LEGACY_QUOTA_EXCEEDED_EPISODE: &str = "legacy";
+
+/// 返回凭据当前 `QuotaExceeded` 耗尽周期标识；未因额度耗尽禁用时返回 `None`。
+fn quota_exceeded_episode_of(entry: &CredentialEntry) -> Option<String> {
+    if !entry.disabled || entry.disabled_reason != Some(DisabledReason::QuotaExceeded) {
+        return None;
+    }
+    Some(
+        entry
+            .quota_exceeded_at
+            .map(|value| value.to_rfc3339())
+            .unwrap_or_else(|| LEGACY_QUOTA_EXCEEDED_EPISODE.to_string()),
+    )
 }
 
 /// 凭据条目快照（用于 Admin API 读取）
@@ -1364,10 +1388,44 @@ pub struct ManagerSnapshot {
     pub available: usize,
 }
 
+/// 余额刷新调度所需的轻量凭据状态（不克隆凭据本体与哈希）
+#[derive(Debug, Clone)]
+pub struct QuotaRefreshEntry {
+    /// 凭据唯一 ID
+    pub id: u64,
+    /// 仅禁用且原因为 `QuotaExceeded` 时存在：本次耗尽周期标识
+    pub episode: Option<String>,
+}
+
+/// 额度池概览所需的轻量凭据状态（不克隆凭据本体与哈希）
+#[derive(Debug, Clone)]
+pub struct QuotaOverviewEntry {
+    /// 凭据唯一 ID
+    pub id: u64,
+    /// 仅禁用且原因为 `QuotaExceeded` 时存在：本次耗尽周期标识
+    pub episode: Option<String>,
+    /// 凭据邮箱（用于概览展示）
+    pub email: Option<String>,
+}
+
 #[derive(Clone)]
 struct ModelCacheEntry {
     response: ListAvailableModelsResponse,
     refreshed_at: Instant,
+}
+
+/// 一次凭据选择扫描的结果与附带分类。
+///
+/// 分类用于判断选号失败后是否值得进入自愈与限流慢路径，避免逐个重扫全部凭据。
+struct SelectionScan {
+    /// 本次选中的凭据；无可用候选时为 `None`
+    pick: Option<(u64, KiroCredentials, Option<Arc<InFlightGuard>>)>,
+    /// 是否存在满足自愈条件的 `TooManyFailures` 禁用凭据（同分组同模型）
+    self_heal_candidate: bool,
+    /// 请求分组内是否还有启用凭据（忽略模型支持、限流与冷却）
+    enabled_in_group: bool,
+    /// 全部启用凭据数（用于「所有凭据均已禁用」错误信息）
+    enabled_total: usize,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -2197,9 +2255,15 @@ impl MultiTokenManager {
     /// 业务请求不会写模型缓存，运行时新增的凭据若不主动拉取会一直是 Unknown：
     /// 它其实不支持的模型也不会被标记为 Unsupported，选号时照样会分到这些
     /// 模型的请求并返回 400。拉取失败时保持 Unknown，与改动前行为一致。
-    fn warm_model_cache_for(self: &Arc<Self>, id: u64) {
+    ///
+    /// 没有可用 tokio 运行时（如同步测试线程）时直接跳过，避免调用方 panic。
+    pub(crate) fn warm_model_cache_for(self: &Arc<Self>, id: u64) {
         let manager = Arc::clone(self);
-        tokio::spawn(async move {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            tracing::debug!(credential_id = id, "当前没有 tokio 运行时，跳过模型缓存预热");
+            return;
+        };
+        handle.spawn(async move {
             match manager.refresh_model_cache_for(id, false).await {
                 Ok(response) => tracing::info!(
                     credential_id = id,
@@ -2402,27 +2466,41 @@ impl MultiTokenManager {
     /// 检查指定模型和分组下是否有可用的凭据（不考虑滑动窗口 RPM 限流）。
     /// 如果全部被自动禁用但满足自愈条件，会自动尝试一次自愈。
     pub fn has_available_credentials(&self, model: Option<&str>, group: Option<&str>) -> bool {
-        let has_candidate = |entries: &[CredentialEntry]| {
-            entries.iter().any(|entry| {
-                !entry.disabled
-                    && group_matches(&entry.credentials.groups, group)
-                    && self.cached_model_support(entry.id, model) != CachedModelSupport::Unsupported
-            })
+        // 一次扫描同时分类：可用候选与可自愈候选，避免全灭时重复扫表。
+        let (has_candidate, self_heal_candidate) = {
+            let entries = self.entries.lock();
+            let mut has_candidate = false;
+            let mut self_heal_candidate = false;
+            for entry in entries.iter() {
+                if !group_matches(&entry.credentials.groups, group)
+                    || self.cached_model_support(entry.id, model) == CachedModelSupport::Unsupported
+                {
+                    continue;
+                }
+                if !entry.disabled {
+                    has_candidate = true;
+                    break;
+                }
+                if entry.disabled_reason == Some(DisabledReason::TooManyFailures) {
+                    self_heal_candidate = true;
+                }
+            }
+            (has_candidate, self_heal_candidate)
         };
 
-        {
-            let entries = self.entries.lock();
-            if has_candidate(&entries) {
-                return true;
-            }
+        if has_candidate {
+            return true;
+        }
+        if !self_heal_candidate || !self.try_self_heal(model, group) {
+            return false;
         }
 
-        if self.try_self_heal(model, group) {
-            let entries = self.entries.lock();
-            return has_candidate(&entries);
-        }
-
-        false
+        let entries = self.entries.lock();
+        entries.iter().any(|entry| {
+            !entry.disabled
+                && group_matches(&entry.credentials.groups, group)
+                && self.cached_model_support(entry.id, model) != CachedModelSupport::Unsupported
+        })
     }
 
     /// 获取指定凭据的在途并发计数（测试 / 诊断用）
@@ -2460,6 +2538,7 @@ impl MultiTokenManager {
         group: Option<&str>,
     ) -> Option<(u64, KiroCredentials)> {
         self.select_next_credential_impl(model, group, true, false)
+            .pick
             .map(|(id, credentials, _)| (id, credentials))
     }
 
@@ -2469,90 +2548,127 @@ impl MultiTokenManager {
         group: Option<&str>,
         update_state: bool,
         claim_in_flight: bool,
-    ) -> Option<(u64, KiroCredentials, Option<Arc<InFlightGuard>>)> {
+    ) -> SelectionScan {
         let mut entries = self.entries.lock();
         let now = Instant::now();
 
         let (mode, invert) = self.resolve_load_balancing_for_group(group);
-        match mode.as_str() {
-            "balanced" => {
-                // SWRR（平滑加权轮询）策略：
-                // 1. 先按在途并发避让，只在并发最少的候选集中选号
-                // 2. 在候选集中按凭据负载因子 (load_factor) 执行平滑加权轮询
-                // 3. 平局时优先选择已确认支持该模型的凭据与高优先级凭据
-                let mut candidates: Vec<(usize, CachedModelSupport)> = entries
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| {
-                        self.entry_available_for_request(e, model, group, now)
-                    })
-                    .map(|(idx, e)| (idx, self.cached_model_support(e.id, model)))
-                    .collect();
+        let balanced = mode.as_str() == "balanced";
+        let mut scan = SelectionScan {
+            pick: None,
+            self_heal_candidate: false,
+            enabled_in_group: false,
+            enabled_total: 0,
+        };
+        // balanced 模式下按 (索引, 模型支持度) 收集候选；priority 模式只保留最优键。
+        let mut candidates: Vec<(usize, CachedModelSupport)> = Vec::new();
+        let mut best_priority: Option<((u32, u64), usize)> = None;
 
-                if candidates.is_empty() {
-                    return None;
+        // 单次扫描完成候选判定与分类，模型支持度每个凭据只计算一次。
+        for (idx, entry) in entries.iter().enumerate() {
+            let support = self.cached_model_support(entry.id, model);
+            let in_group = group_matches(&entry.credentials.groups, group);
+            if !entry.disabled {
+                scan.enabled_total += 1;
+                if in_group {
+                    scan.enabled_in_group = true;
                 }
-
-                // 过滤到最小 in_flight（并发避让优先）
-                let min_in_flight = candidates
-                    .iter()
-                    .map(|(idx, _)| entries[*idx].in_flight.load(Ordering::Relaxed))
-                    .min()
-                    .unwrap();
-                candidates.retain(|(idx, _)| {
-                    entries[*idx].in_flight.load(Ordering::Relaxed) == min_in_flight
-                });
-
-                let total_weight: i64 = candidates
-                    .iter()
-                    .map(|(idx, _)| {
-                        entries[*idx].credentials.effective_load_factor() as i64
-                    })
-                    .sum();
-
-                // SWRR 步进：每个候选的 current_weight += effective_load_factor
-                if update_state {
-                    for (idx, _) in &candidates {
-                        let weight = entries[*idx].credentials.effective_load_factor() as i64;
-                        entries[*idx].current_weight += weight;
-                    }
-                }
-
-                let best_candidate = candidates.iter().max_by_key(|(idx, support)| {
-                    let e = &entries[*idx];
-                    let weight = e.credentials.effective_load_factor() as i64;
-                    let current_weight = if update_state {
-                        e.current_weight
-                    } else {
-                        e.current_weight + weight
-                    };
-                    let discovery_rank = usize::from(*support != CachedModelSupport::Confirmed);
-                    (
-                        current_weight,
-                        std::cmp::Reverse(discovery_rank),
-                        std::cmp::Reverse(priority_key(e.credentials.priority, invert)),
-                        std::cmp::Reverse(e.id),
-                    )
-                });
-
-                let &(best_idx, _) = best_candidate?;
-                if update_state {
-                    entries[best_idx].current_weight -= total_weight;
-                }
-                let best_id = entries[best_idx].id;
-                let best_creds = entries[best_idx].credentials.clone();
-                let guard = claim_in_flight.then(|| Arc::new(InFlightGuard::new(Arc::clone(&entries[best_idx].in_flight))));
-                Some((best_id, best_creds, guard))
+            } else if in_group
+                && entry.disabled_reason == Some(DisabledReason::TooManyFailures)
+                && support != CachedModelSupport::Unsupported
+            {
+                scan.self_heal_candidate = true;
             }
-            _ => {
-                // priority 模式（默认）：严格按 (priority_key, id) 升序固定顺序选择。
-                entries
-                    .iter()
-                    .filter(|e| self.entry_available_for_request(e, model, group, now))
-                    .min_by_key(|e| (priority_key(e.credentials.priority, invert), e.id))
-                    .map(|entry| (entry.id, entry.credentials.clone(), claim_in_flight.then(|| Arc::new(InFlightGuard::new(Arc::clone(&entry.in_flight))))))
+            let available = support != CachedModelSupport::Unsupported
+                && !entry.disabled
+                && !entry
+                    .throttled_until
+                    .map(|until| until > now)
+                    .unwrap_or(false)
+                && !self.rpm_exceeded(entry, now)
+                && in_group;
+            if !available {
+                continue;
+            }
+            if balanced {
+                candidates.push((idx, support));
+            } else {
+                let key = (priority_key(entry.credentials.priority, invert), entry.id);
+                if best_priority.is_none_or(|(best_key, _)| key < best_key) {
+                    best_priority = Some((key, idx));
+                }
             }
         }
+
+        if balanced {
+            // SWRR（平滑加权轮询）策略：
+            // 1. 先按在途并发避让，只在并发最少的候选集中选号
+            // 2. 在候选集中按凭据负载因子 (load_factor) 执行平滑加权轮询
+            // 3. 平局时优先选择已确认支持该模型的凭据与高优先级凭据
+            if candidates.is_empty() {
+                return scan;
+            }
+
+            // 过滤到最小 in_flight（并发避让优先）
+            let min_in_flight = candidates
+                .iter()
+                .map(|(idx, _)| entries[*idx].in_flight.load(Ordering::Relaxed))
+                .min()
+                .unwrap();
+            candidates.retain(|(idx, _)| {
+                entries[*idx].in_flight.load(Ordering::Relaxed) == min_in_flight
+            });
+
+            let total_weight: i64 = candidates
+                .iter()
+                .map(|(idx, _)| entries[*idx].credentials.effective_load_factor() as i64)
+                .sum();
+
+            // SWRR 步进：每个候选的 current_weight += effective_load_factor
+            if update_state {
+                for (idx, _) in &candidates {
+                    let weight = entries[*idx].credentials.effective_load_factor() as i64;
+                    entries[*idx].current_weight += weight;
+                }
+            }
+
+            let best_candidate = candidates.iter().max_by_key(|(idx, support)| {
+                let e = &entries[*idx];
+                let weight = e.credentials.effective_load_factor() as i64;
+                let current_weight = if update_state {
+                    e.current_weight
+                } else {
+                    e.current_weight + weight
+                };
+                let discovery_rank = usize::from(*support != CachedModelSupport::Confirmed);
+                (
+                    current_weight,
+                    std::cmp::Reverse(discovery_rank),
+                    std::cmp::Reverse(priority_key(e.credentials.priority, invert)),
+                    std::cmp::Reverse(e.id),
+                )
+            });
+
+            let Some(&(best_idx, _)) = best_candidate else {
+                return scan;
+            };
+            if update_state {
+                entries[best_idx].current_weight -= total_weight;
+            }
+            let best_id = entries[best_idx].id;
+            let best_creds = entries[best_idx].credentials.clone();
+            let guard = claim_in_flight
+                .then(|| Arc::new(InFlightGuard::new(Arc::clone(&entries[best_idx].in_flight))));
+            scan.pick = Some((best_id, best_creds, guard));
+        } else if let Some((_, best_idx)) = best_priority {
+            // priority 模式（默认）：严格按 (priority_key, id) 升序固定顺序选择。
+            let entry = &entries[best_idx];
+            let guard = claim_in_flight
+                .then(|| Arc::new(InFlightGuard::new(Arc::clone(&entry.in_flight))));
+            scan.pick = Some((entry.id, entry.credentials.clone(), guard));
+        }
+
+        scan
     }
 
     /// 获取 API 调用上下文
@@ -2682,23 +2798,51 @@ impl MultiTokenManager {
                 // 粘性未命中时两种模式都按当前请求重新选择。priority 模式不能复用 current_id，
                 // 否则高优先级凭据从 RPM/冷却恢复后无法在下一次请求立即回切。
                 let (sticky_pick, route) = self.sticky_candidate(session, model, group);
-                let mut best = sticky_pick.map(|(id, credentials)| {
-                    let guard = if update_current { self.acquire_in_flight_guard(id).map(Arc::new) } else { None };
-                    (id, credentials, guard)
-                }).or_else(|| self.select_next_credential_impl(model, group, update_current, update_current));
+                let (selected, scan) = match sticky_pick {
+                    Some((id, credentials)) => {
+                        let guard = if update_current {
+                            self.acquire_in_flight_guard(id).map(Arc::new)
+                        } else {
+                            None
+                        };
+                        (Some((id, credentials, guard)), None)
+                    }
+                    None => {
+                        let mut scan = self
+                            .select_next_credential_impl(model, group, update_current, update_current);
+                        // 没有可用凭据：如果是"自动禁用导致全灭"，做一次受控自愈
+                        // （受冷却间隔与连续轮数上限约束，避免持续 403 死循环）。
+                        if scan.pick.is_none()
+                            && scan.self_heal_candidate
+                            && self.try_self_heal(model, group)
+                        {
+                            scan = self.select_next_credential_impl(
+                                model,
+                                group,
+                                update_current,
+                                update_current,
+                            );
+                        }
+                        let pick = scan.pick.take();
+                        (pick, Some(scan))
+                    }
+                };
 
-                // 没有可用凭据：如果是"自动禁用导致全灭"，做一次受控自愈
-                // （受冷却间隔与连续轮数上限约束，避免持续 403 死循环）。
-                if best.is_none() && self.try_self_heal(model, group) {
-                    best = self.select_next_credential_impl(model, group, update_current, update_current);
-                }
-
-                let (id, credentials, in_flight) = if let Some((new_id, new_creds, guard)) = best {
+                let (id, credentials, in_flight) = if let Some((new_id, new_creds, guard)) = selected {
                     if update_current {
                         let mut current_id = self.current_id.lock();
                         *current_id = new_id;
                     }
                     (new_id, new_creds, guard)
+                } else if let Some(scan) =
+                    scan.as_ref().filter(|scan| !scan.enabled_in_group)
+                {
+                    // 请求分组内已无任何启用凭据：RPM/冷却/计数重扫都必然为空，直接失败。
+                    return Err(NoAvailableCredentialsError::new(format!(
+                        "所有凭据均已禁用（{}/{}）",
+                        scan.enabled_total, total
+                    ))
+                    .into());
                 } else {
                     let entries = self.entries.lock();
                     // RPM 打满（而非全部禁用）时回 429 并带 Retry-After，
@@ -3371,6 +3515,7 @@ impl MultiTokenManager {
                 entries[entry_index].disabled = true;
                 entries[entry_index].disabled_reason = Some(DisabledReason::TooManyFailures);
                 entries[entry_index].quota_exceeded_at = None;
+                entries[entry_index].clear_transient_allocation_state();
                 disabled_now = true;
                 tracing::error!("凭据 #{} 已连续失败 {} 次，已被禁用", id, failure_count);
 
@@ -3406,6 +3551,7 @@ impl MultiTokenManager {
             )
         };
         if newly_disabled {
+            // TooManyFailures 可被自愈恢复，保留模型缓存以维持按模型过滤的自愈语义。
             if let Err(error) = self.persist_credentials() {
                 tracing::warn!("凭据 #{} 自动禁用状态持久化失败: {}", id, error);
             }
@@ -3449,6 +3595,7 @@ impl MultiTokenManager {
             entry.quota_exceeded_at = None;
             entry.last_used_at = Some(Utc::now().to_rfc3339());
             entry.clear_self_heal_streak();
+            entry.clear_transient_allocation_state();
             // 设为阈值，便于在管理面板中直观看到该凭据已不可用
             entry.failure_count = MAX_FAILURES_PER_CREDENTIAL;
             entry.total_failure_count += 1;
@@ -3485,6 +3632,7 @@ impl MultiTokenManager {
                 false
             }
         };
+        self.remove_model_cache(id);
         if let Err(error) = self.persist_credentials() {
             tracing::warn!("凭据 #{} 封禁状态持久化失败: {}", id, error);
         }
@@ -3517,6 +3665,7 @@ impl MultiTokenManager {
                     entry.disabled_reason = Some(DisabledReason::Suspended);
                     entry.quota_exceeded_at = None;
                     entry.clear_self_heal_streak();
+                    entry.clear_transient_allocation_state();
                     entry.failure_count = MAX_FAILURES_PER_CREDENTIAL;
                     entry.last_used_at = Some(Utc::now().to_rfc3339());
                     updated.push(id);
@@ -3540,6 +3689,9 @@ impl MultiTokenManager {
             }
         }
         if !updated.is_empty() {
+            for id in &updated {
+                self.remove_model_cache(*id);
+            }
             self.persist_credentials()?;
             self.save_stats_debounced();
         }
@@ -3681,7 +3833,7 @@ impl MultiTokenManager {
         model: Option<&str>,
         group: Option<&str>,
     ) -> bool {
-        let result = {
+        let (result, newly_disabled) = {
             let mut entries = self.entries.lock();
             let mut current_id = self.current_id.lock();
 
@@ -3705,6 +3857,7 @@ impl MultiTokenManager {
                 entry.quota_exceeded_at = Some(now);
                 entry.last_used_at = Some(now.to_rfc3339());
                 entry.clear_self_heal_streak();
+                entry.clear_transient_allocation_state();
                 // 设为阈值，便于在管理面板中直观看到该凭据已不可用
                 entry.failure_count = MAX_FAILURES_PER_CREDENTIAL;
                 entry.total_failure_count += 1;
@@ -3742,12 +3895,15 @@ impl MultiTokenManager {
                     next.id,
                     next.credentials.priority
                 );
-                true
+                (true, newly_disabled)
             } else {
                 tracing::error!("所有凭据均已禁用！");
-                false
+                (false, newly_disabled)
             }
         };
+        for id in &newly_disabled {
+            self.remove_model_cache(*id);
+        }
         if let Err(error) = self.persist_credentials() {
             tracing::warn!("凭据 #{} 额度禁用状态持久化失败: {}", id, error);
         }
@@ -3791,6 +3947,7 @@ impl MultiTokenManager {
                 entry.disabled_reason = Some(DisabledReason::TooManyRefreshFailures);
                 entry.quota_exceeded_at = None;
                 entry.clear_self_heal_streak();
+                entry.clear_transient_allocation_state();
 
                 tracing::error!(
                     "凭据 #{} Token 已连续刷新失败 {} 次，已被禁用",
@@ -3826,6 +3983,7 @@ impl MultiTokenManager {
             }
         };
         if newly_disabled {
+            self.remove_model_cache(id);
             if let Err(error) = self.persist_credentials() {
                 tracing::warn!("凭据 #{} Token 刷新禁用状态持久化失败: {}", id, error);
             }
@@ -3857,6 +4015,7 @@ impl MultiTokenManager {
             entry.disabled_reason = Some(DisabledReason::InvalidRefreshToken);
             entry.quota_exceeded_at = None;
             entry.clear_self_heal_streak();
+            entry.clear_transient_allocation_state();
 
             tracing::error!(
                 "凭据 #{} refreshToken 已失效 (invalid_grant)，已立即禁用",
@@ -3888,6 +4047,7 @@ impl MultiTokenManager {
                 false
             }
         };
+        self.remove_model_cache(id);
         if let Err(error) = self.persist_credentials() {
             tracing::warn!("凭据 #{} 无效 Token 禁用状态持久化失败: {}", id, error);
         }
@@ -4058,6 +4218,57 @@ impl MultiTokenManager {
         }
     }
 
+    /// 返回余额刷新所需的轻量快照：启用凭据与仅因 `QuotaExceeded` 禁用的凭据。
+    ///
+    /// 其它禁用原因的凭据不会进入余额刷新，避免每轮复制全部凭据字段与哈希。
+    pub fn quota_refresh_snapshot(&self) -> Vec<QuotaRefreshEntry> {
+        let entries = self.entries.lock();
+        entries
+            .iter()
+            .filter_map(|entry| {
+                if !entry.disabled {
+                    return Some(QuotaRefreshEntry {
+                        id: entry.id,
+                        episode: None,
+                    });
+                }
+                quota_exceeded_episode_of(entry).map(|episode| QuotaRefreshEntry {
+                    id: entry.id,
+                    episode: Some(episode),
+                })
+            })
+            .collect()
+    }
+
+    /// 返回额度池概览所需的轻量快照：启用凭据与仅因 `QuotaExceeded` 禁用的凭据。
+    pub fn quota_overview_snapshot(&self) -> Vec<QuotaOverviewEntry> {
+        let entries = self.entries.lock();
+        entries
+            .iter()
+            .filter_map(|entry| {
+                let episode = if entry.disabled {
+                    Some(quota_exceeded_episode_of(entry)?)
+                } else {
+                    None
+                };
+                Some(QuotaOverviewEntry {
+                    id: entry.id,
+                    episode,
+                    email: entry.credentials.email.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// 读取单个凭据当前 `QuotaExceeded` 耗尽周期标识，不克隆整表快照。
+    pub fn quota_exceeded_episode_for(&self, id: u64) -> Option<String> {
+        let entries = self.entries.lock();
+        entries
+            .iter()
+            .find(|entry| entry.id == id)
+            .and_then(quota_exceeded_episode_of)
+    }
+
     /// 设置凭据禁用状态（Admin API）
     pub fn set_disabled(&self, id: u64, disabled: bool) -> anyhow::Result<()> {
         {
@@ -4079,7 +4290,12 @@ impl MultiTokenManager {
             } else {
                 entry.disabled_reason = Some(DisabledReason::Manual);
                 entry.clear_self_heal_streak();
+                entry.clear_transient_allocation_state();
             }
+        }
+        if disabled {
+            // 禁用后不再需要凭据级模型缓存，释放已缓存的模型列表
+            self.remove_model_cache(id);
         }
         // 持久化更改
         self.persist_credentials()?;
@@ -4197,6 +4413,7 @@ impl MultiTokenManager {
     /// 与手动禁用不同，原因记录为 `QuotaExceeded`，便于自愈逻辑识别。
     /// 同一上游账号的重复凭据会一并禁用。
     pub fn disable_quota_exceeded(&self, id: u64) -> anyhow::Result<()> {
+        let mut newly_disabled = Vec::new();
         {
             let mut entries = self.entries.lock();
             let target_credentials = entries
@@ -4215,6 +4432,10 @@ impl MultiTokenManager {
                 }
                 let already_quota_exceeded =
                     entry.disabled && entry.disabled_reason == Some(DisabledReason::QuotaExceeded);
+                if !entry.disabled {
+                    newly_disabled.push(entry.id);
+                    entry.clear_transient_allocation_state();
+                }
                 entry.disabled = true;
                 entry.disabled_reason = Some(DisabledReason::QuotaExceeded);
                 if already_quota_exceeded {
@@ -4224,6 +4445,9 @@ impl MultiTokenManager {
                 }
                 entry.clear_self_heal_streak();
             }
+        }
+        for id in &newly_disabled {
+            self.remove_model_cache(*id);
         }
         self.persist_credentials()?;
         Ok(())
@@ -4281,6 +4505,7 @@ impl MultiTokenManager {
             true
         };
         if updated {
+            self.remove_model_cache(id);
             if let Err(error) = self.persist_credentials() {
                 tracing::warn!("凭据 #{} 无效 Token 禁用状态持久化失败: {}", id, error);
             }
@@ -6307,8 +6532,14 @@ mod tests {
         let mut config = Config::default();
         config.load_balancing_mode = "balanced".to_string();
         let manager = MultiTokenManager::new(config, vec![grouped_cred("first", &[]), grouped_cred("second", &[])], None, None, false).unwrap();
-        let (first, _, first_guard) = manager.select_next_credential_impl(None, None, true, true).unwrap();
-        let (second, _, second_guard) = manager.select_next_credential_impl(None, None, true, true).unwrap();
+        let (first, _, first_guard) = manager
+            .select_next_credential_impl(None, None, true, true)
+            .pick
+            .unwrap();
+        let (second, _, second_guard) = manager
+            .select_next_credential_impl(None, None, true, true)
+            .pick
+            .unwrap();
         assert_ne!(first, second);
         assert_eq!(manager.get_in_flight(first), 1);
         drop(first_guard);
@@ -7171,6 +7402,154 @@ mod tests {
         // 手动重置可恢复（误判逃生途径）
         manager.reset_and_enable(1).unwrap();
         assert_eq!(manager.available_count(), 1);
+    }
+
+    #[test]
+    fn quota_snapshots_match_full_snapshot_and_legacy_episode() {
+        let manager = MultiTokenManager::new(
+            Config::default(),
+            vec![
+                KiroCredentials {
+                    id: Some(1),
+                    email: Some("enabled@example.com".to_string()),
+                    ..Default::default()
+                },
+                KiroCredentials {
+                    id: Some(2),
+                    email: Some("quota@example.com".to_string()),
+                    ..Default::default()
+                },
+                KiroCredentials {
+                    id: Some(3),
+                    email: Some("suspended@example.com".to_string()),
+                    ..Default::default()
+                },
+                KiroCredentials {
+                    id: Some(4),
+                    email: Some("legacy@example.com".to_string()),
+                    ..Default::default()
+                },
+                KiroCredentials {
+                    id: Some(5),
+                    email: Some("manual@example.com".to_string()),
+                    ..Default::default()
+                },
+            ],
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        manager.report_quota_exhausted(2);
+        manager.report_suspended(3);
+        {
+            let mut entries = manager.entries.lock();
+            let legacy = entries.iter_mut().find(|entry| entry.id == 4).unwrap();
+            legacy.disabled = true;
+            legacy.disabled_reason = Some(DisabledReason::QuotaExceeded);
+            legacy.quota_exceeded_at = None;
+        }
+        manager.set_disabled(5, true).unwrap();
+
+        let full = manager.snapshot();
+        for entry in &full.entries {
+            let expected = if entry.disabled
+                && entry.disabled_reason.as_deref() == Some("QuotaExceeded")
+            {
+                Some(
+                    entry
+                        .quota_exceeded_at
+                        .clone()
+                        .unwrap_or_else(|| LEGACY_QUOTA_EXCEEDED_EPISODE.to_string()),
+                )
+            } else {
+                None
+            };
+            assert_eq!(manager.quota_exceeded_episode_for(entry.id), expected);
+        }
+        assert_eq!(manager.quota_exceeded_episode_for(1), None);
+        assert!(manager.quota_exceeded_episode_for(2).is_some());
+        assert_eq!(manager.quota_exceeded_episode_for(3), None);
+        assert_eq!(
+            manager.quota_exceeded_episode_for(4).as_deref(),
+            Some(LEGACY_QUOTA_EXCEEDED_EPISODE)
+        );
+        assert_eq!(manager.quota_exceeded_episode_for(5), None);
+
+        let refresh = manager.quota_refresh_snapshot();
+        assert_eq!(
+            refresh.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+            vec![1, 2, 4]
+        );
+        assert_eq!(refresh[0].episode, None);
+        assert!(refresh[1].episode.is_some());
+        assert_eq!(
+            refresh[2].episode.as_deref(),
+            Some(LEGACY_QUOTA_EXCEEDED_EPISODE)
+        );
+
+        let overview = manager.quota_overview_snapshot();
+        assert_eq!(
+            overview.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+            vec![1, 2, 4]
+        );
+        assert_eq!(
+            overview[0].email.as_deref(),
+            Some("enabled@example.com")
+        );
+        assert_eq!(overview[1].episode, refresh[1].episode);
+        assert_eq!(overview[2].email.as_deref(), Some("legacy@example.com"));
+    }
+
+    #[tokio::test]
+    async fn quota_disable_clears_model_cache_and_transient_state_then_rewarms() {
+        let manager = Arc::new(
+            MultiTokenManager::new(
+                Config::default(),
+                vec![KiroCredentials {
+                    id: Some(1),
+                    ..Default::default()
+                }],
+                None,
+                None,
+                false,
+            )
+            .unwrap(),
+        );
+        seed_model_cache(&manager, 1, &["old-model"]);
+        manager.report_account_throttled_for_request(1, StdDuration::from_secs(60), None, None);
+        manager
+            .entries
+            .lock()
+            .iter_mut()
+            .find(|entry| entry.id == 1)
+            .unwrap()
+            .rpm_window
+            .push_back(Instant::now());
+
+        manager.report_quota_exhausted_for_request(1, None, None);
+
+        assert!(manager.cached_model_response(1, false).is_none());
+        assert!(!manager.model_refresh_locks.lock().contains_key(&1));
+        {
+            let entries = manager.entries.lock();
+            let entry = entries.iter().find(|entry| entry.id == 1).unwrap();
+            assert!(entry.rpm_window.is_empty());
+            assert!(entry.throttled_until.is_none());
+            assert_eq!(entry.account_throttle_hits, 0);
+            assert!(entry.account_throttle_window_start.is_none());
+        }
+
+        manager.set_test_models_fetcher(test_fetcher(
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            |_| async { Ok::<_, anyhow::Error>(model_response(&["glm-5"])) },
+        ));
+        assert!(manager.recover_quota_exceeded(1).unwrap());
+        manager.warm_model_cache_for(1);
+        wait_until(|| {
+            manager.cached_model_support(1, Some("glm-5")) == CachedModelSupport::Confirmed
+        })
+        .await;
     }
 
     #[test]

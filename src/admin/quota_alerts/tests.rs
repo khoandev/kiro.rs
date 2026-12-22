@@ -657,6 +657,25 @@ async fn missing_channel_after_restart_still_allows_disabling_each_mode() {
 }
 
 #[tokio::test]
+async fn process_round_skips_when_both_alert_modes_disabled() {
+    let alerts = create(Path::new(":memory:"));
+    let (url, received, task) = webhook(json!({"code": 0})).await;
+    {
+        let mut runtime = alerts.runtime.lock();
+        runtime.channel.webhook = url;
+        let mut disabled = settings();
+        disabled.account.enabled = false;
+        disabled.pool.enabled = false;
+        runtime.store.state.settings = disabled;
+    }
+    let now = chrono::Utc::now().timestamp();
+    alerts.process_round(&round(now)).await.unwrap();
+    assert!(received.lock().is_empty());
+    assert!(alerts.response().last_delivery.is_none());
+    task.abort();
+}
+
+#[tokio::test]
 async fn round_submission_does_not_wait_for_delivery_and_worker_deduplicates() {
     let alerts = create(Path::new(":memory:"));
     let (url, received, task) = webhook(json!({"code": 0})).await;

@@ -6,8 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::admin::types::BalanceResponse;
 use crate::kiro::token_manager::CredentialEntrySnapshot;
 
-/// 旧版本持久化凭据缺少 `quotaExceededAt` 字段时的兼容占位标识。
-pub const LEGACY_QUOTA_EXCEEDED_EPISODE: &str = "legacy";
+pub use crate::kiro::token_manager::LEGACY_QUOTA_EXCEEDED_EPISODE;
 
 /// 无 `nextResetAt` 元数据的 `QuotaExceeded` 凭据在池统计中的最长保留窗口（31 天，覆盖完整月度周期）。
 pub const UNKNOWN_CYCLE_QUOTA_EXCEEDED_MAX_SECS: f64 = 31.0 * 86_400.0;
