@@ -26,7 +26,7 @@ use super::{AdminState, error::AdminServiceError};
 use delivery::FeishuChannel;
 use model::{AccountUsage, PoolOverview};
 pub use model::{
-    AlertSettings, BalanceRound, BalanceSample, LEGACY_QUOTA_EXCEEDED_EPISODE,
+    AlertSettings, BalanceRound, BalanceSample,
     UNKNOWN_CYCLE_QUOTA_EXCEEDED_MAX_SECS, parse_quota_exceeded_timestamp,
     quota_exceeded_episode, valid_reset_timestamp,
 };

@@ -119,6 +119,37 @@ impl fmt::Display for RefreshTokenInvalidError {
 
 impl std::error::Error for RefreshTokenInvalidError {}
 
+/// 刷新 Token 被上游拒绝（HTTP 403）
+///
+/// 403 可能是临时权限/风控状态，不应计入永久失败次数。
+/// 凭据进入固定冷却后再次尝试刷新。
+#[derive(Debug)]
+pub(crate) struct RefreshTokenForbiddenError {
+    pub message: String,
+}
+
+impl fmt::Display for RefreshTokenForbiddenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for RefreshTokenForbiddenError {}
+
+/// 凭据仍在刷新 403 冷却期内，本次跳过上游请求
+#[derive(Debug)]
+pub(crate) struct RefreshTokenCooldownError {
+    pub message: String,
+}
+
+impl fmt::Display for RefreshTokenCooldownError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for RefreshTokenCooldownError {}
+
 /// 刷新 Token
 pub(crate) async fn refresh_token(
     credentials: &KiroCredentials,
@@ -247,6 +278,12 @@ async fn refresh_social_token(
             }
             .into());
         }
+        if status.as_u16() == 403 {
+            return Err(RefreshTokenForbiddenError {
+                message: format!("权限不足，无法刷新 Token: {} {}", status, body_text),
+            }
+            .into());
+        }
 
         let error_msg = match status.as_u16() {
             401 => "OAuth 凭证已过期或无效，需要重新认证",
@@ -350,6 +387,12 @@ async fn refresh_idc_token(
             }
             .into());
         }
+        if status.as_u16() == 403 {
+            return Err(RefreshTokenForbiddenError {
+                message: format!("权限不足，无法刷新 Token: {} {}", status, body_text),
+            }
+            .into());
+        }
 
         let error_msg = match status.as_u16() {
             401 => "IdC 凭证已过期或无效，需要重新认证",
@@ -450,6 +493,12 @@ async fn refresh_external_idp_token(
                     "External IdP refreshToken 已失效 (invalid_grant): {}",
                     body_text
                 ),
+            }
+            .into());
+        }
+        if status.as_u16() == 403 {
+            return Err(RefreshTokenForbiddenError {
+                message: format!("权限不足，无法刷新 Token: {} {}", status, body_text),
             }
             .into());
         }
@@ -1100,6 +1149,9 @@ struct CredentialEntry {
     /// `Some(t)` 且 `t > now()` 时视为不可用；`t <= now()` 时自动恢复。
     /// 不持久化，进程重启后清空。
     throttled_until: Option<Instant>,
+    /// Token 刷新返回 403 后的冷却到期时间；到期前跳过该凭据并避免重复请求刷新端点。
+    /// 不持久化，进程重启后清空。
+    refresh_forbidden_until: Option<Instant>,
     /// 当前滑动窗口内累计的账号级 429 次数（未达 min_hits 时不冷却）。
     /// 成功、窗口过期或实际冷却后清零；不持久化。
     account_throttle_hits: u32,
@@ -1125,6 +1177,14 @@ struct CredentialEntry {
 }
 
 impl CredentialEntry {
+    /// 当前生效的临时冷却到期时间（429 冷却与刷新 403 冷却取较晚者）
+    fn cooldown_until(&self) -> Option<Instant> {
+        match (self.throttled_until, self.refresh_forbidden_until) {
+            (Some(throttle), Some(refresh)) => Some(throttle.max(refresh)),
+            (throttle, refresh) => throttle.or(refresh),
+        }
+    }
+
     /// 清空失败计数与禁用/冷却状态，让凭据重新参与调度
     fn reset_health(&mut self) {
         self.failure_count = 0;
@@ -1134,6 +1194,7 @@ impl CredentialEntry {
         self.disabled_reason = None;
         self.quota_exceeded_at = None;
         self.throttled_until = None;
+        self.refresh_forbidden_until = None;
         self.account_throttle_hits = 0;
         self.account_throttle_window_start = None;
         self.rpm_window.clear();
@@ -1210,6 +1271,7 @@ impl CredentialEntry {
     /// 清空禁用后不再适用的临时分配状态（限流冷却与 RPM 滑动窗口）
     fn clear_transient_allocation_state(&mut self) {
         self.throttled_until = None;
+        self.refresh_forbidden_until = None;
         self.account_throttle_hits = 0;
         self.account_throttle_window_start = None;
         self.rpm_window.clear();
@@ -1349,7 +1411,7 @@ pub struct CredentialEntrySnapshot {
     /// 最近一次进入 QuotaExceeded 的时间（RFC3339）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quota_exceeded_at: Option<String>,
-    /// 临时冷却剩余秒数（账号级 429 风控）；冷却中且 `> 0` 才返回
+    /// 临时冷却剩余秒数（账号级 429 风控或刷新 Token 403 冷却）；冷却中且 `> 0` 才返回
     #[serde(skip_serializing_if = "Option::is_none")]
     pub throttled_remaining_secs: Option<u64>,
     /// 端点名称（未显式配置时返回 None，由 Admin 层回退到默认值）
@@ -1547,6 +1609,8 @@ type TestModelsFetcher = Arc<
 
 /// 每个凭据最大 API 调用失败次数
 const MAX_FAILURES_PER_CREDENTIAL: u32 = 3;
+/// Token 刷新遇到上游 403 后的冷却秒数。
+const REFRESH_FORBIDDEN_COOLDOWN_SECS: u64 = 300;
 
 /// 单账号 RPM 限流的滑动窗口长度（秒）。固定 60 秒 = 每分钟。
 const RPM_WINDOW_SECS: u64 = 60;
@@ -1803,6 +1867,7 @@ impl MultiTokenManager {
                     success_count: 0,
                     last_used_at: None,
                     throttled_until: None,
+                    refresh_forbidden_until: None,
                     account_throttle_hits: 0,
                     account_throttle_window_start: None,
                     rpm_window: VecDeque::new(),
@@ -2184,10 +2249,7 @@ impl MultiTokenManager {
             .iter()
             .filter(|entry| {
                 !entry.disabled
-                    && !entry
-                        .throttled_until
-                        .map(|until| until > now)
-                        .unwrap_or(false)
+                    && !entry.cooldown_until().map(|until| until > now).unwrap_or(false)
                     && group_matches(&entry.credentials.groups, group)
             })
             .map(|entry| entry.id)
@@ -2296,7 +2358,7 @@ impl MultiTokenManager {
         self.entries
             .lock()
             .iter()
-            .filter(|e| !e.disabled && !e.throttled_until.map(|t| t > now).unwrap_or(false))
+            .filter(|e| !e.disabled && !e.cooldown_until().map(|t| t > now).unwrap_or(false))
             .count()
     }
 
@@ -2321,10 +2383,7 @@ impl MultiTokenManager {
         now: Instant,
     ) -> bool {
         !entry.disabled
-            && !entry
-                .throttled_until
-                .map(|until| until > now)
-                .unwrap_or(false)
+            && !entry.cooldown_until().map(|until| until > now).unwrap_or(false)
             && !self.rpm_exceeded(entry, now)
             && group_matches(&entry.credentials.groups, group)
             && self.cached_model_support(entry.id, model) != CachedModelSupport::Unsupported
@@ -2372,10 +2431,7 @@ impl MultiTokenManager {
 
         for entry in entries.iter().filter(|entry| {
             !entry.disabled
-                && !entry
-                    .throttled_until
-                    .map(|until| until > now)
-                    .unwrap_or(false)
+                && !entry.cooldown_until().map(|until| until > now).unwrap_or(false)
                 && group_matches(&entry.credentials.groups, group)
                 && self.cached_model_support(entry.id, model) != CachedModelSupport::Unsupported
         }) {
@@ -2581,10 +2637,7 @@ impl MultiTokenManager {
             }
             let available = support != CachedModelSupport::Unsupported
                 && !entry.disabled
-                && !entry
-                    .throttled_until
-                    .map(|until| until > now)
-                    .unwrap_or(false)
+                && !entry.cooldown_until().map(|until| until > now).unwrap_or(false)
                 && !self.rpm_exceeded(entry, now)
                 && in_group;
             if !available {
@@ -2857,7 +2910,11 @@ impl MultiTokenManager {
                         .filter(|entry| !entry.disabled
                             && group_matches(&entry.credentials.groups, group)
                             && self.cached_model_support(entry.id, model) != CachedModelSupport::Unsupported)
-                        .filter_map(|entry| entry.throttled_until.and_then(|until| until.checked_duration_since(now)))
+                        .filter_map(|entry| {
+                            entry
+                                .cooldown_until()
+                                .and_then(|until| until.checked_duration_since(now))
+                        })
                         .map(|duration| duration.as_secs().saturating_add(u64::from(duration.subsec_nanos() > 0)))
                         .min()
                     {
@@ -2932,6 +2989,11 @@ impl MultiTokenManager {
             }
             tracing::warn!("凭据 #{} refreshToken 永久失效: {}", id, error);
             Ok(Some(self.report_refresh_token_invalid(id)))
+        } else if error.downcast_ref::<RefreshTokenForbiddenError>().is_some() {
+            Ok(Some(self.report_refresh_forbidden(id)))
+        } else if error.downcast_ref::<RefreshTokenCooldownError>().is_some() {
+            let entries = self.entries.lock();
+            Ok(Some(entries.iter().any(|e| !e.disabled)))
         } else {
             tracing::warn!("凭据 #{} Token 刷新失败: {}", id, error);
             Ok(Some(self.report_refresh_failure(id)))
@@ -2952,7 +3014,58 @@ impl MultiTokenManager {
             }
             return;
         }
+        if error.downcast_ref::<RefreshTokenForbiddenError>().is_some() {
+            self.report_refresh_forbidden(id);
+            return;
+        }
+        if error.downcast_ref::<RefreshTokenCooldownError>().is_some() {
+            return;
+        }
         self.report_refresh_failure(id);
+    }
+
+    /// 读取凭据刷新 403 冷却的剩余秒数；未冷却时返回 `None`。
+    fn refresh_forbidden_remaining_secs(&self, id: u64) -> Option<u64> {
+        let entries = self.entries.lock();
+        let entry = entries.iter().find(|entry| entry.id == id)?;
+        let now = Instant::now();
+        entry
+            .refresh_forbidden_until
+            .and_then(|until| until.checked_duration_since(now))
+            .map(|duration| {
+                duration
+                    .as_secs()
+                    .saturating_add(u64::from(duration.subsec_nanos() > 0))
+            })
+            .filter(|secs| *secs > 0)
+    }
+
+    /// 记录一次刷新 403，将凭据放入固定冷却期；不计入永久失败次数。
+    /// 返回当前是否仍有启用凭据。
+    fn report_refresh_forbidden(&self, id: u64) -> bool {
+        let until = Instant::now() + StdDuration::from_secs(REFRESH_FORBIDDEN_COOLDOWN_SECS);
+        let mut entries = self.entries.lock();
+        if let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) {
+            if !entry.disabled {
+                entry.refresh_forbidden_until = Some(match entry.refresh_forbidden_until {
+                    Some(previous) if previous > until => previous,
+                    _ => until,
+                });
+                tracing::warn!(
+                    "凭据 #{} Token 刷新被上游拒绝 (403)，冷却 {} 秒后重试",
+                    id,
+                    REFRESH_FORBIDDEN_COOLDOWN_SECS
+                );
+            }
+        }
+        entries.iter().any(|entry| !entry.disabled)
+    }
+
+    fn clear_refresh_forbidden(&self, id: u64) {
+        let mut entries = self.entries.lock();
+        if let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) {
+            entry.refresh_forbidden_until = None;
+        }
     }
 
     async fn refresh_or_note(
@@ -2961,8 +3074,20 @@ impl MultiTokenManager {
         credentials: &KiroCredentials,
         proxy: Option<&ProxyConfig>,
     ) -> anyhow::Result<KiroCredentials> {
+        if let Some(remaining) = self.refresh_forbidden_remaining_secs(id) {
+            return Err(RefreshTokenCooldownError {
+                message: format!(
+                    "凭据 #{} Token 刷新处于 403 冷却中，{} 秒后重试",
+                    id, remaining
+                ),
+            }
+            .into());
+        }
         match refresh_token(credentials, &self.config, proxy).await {
-            Ok(credentials) => Ok(credentials),
+            Ok(credentials) => {
+                self.clear_refresh_forbidden(id);
+                Ok(credentials)
+            }
             Err(error) => {
                 self.note_refresh_failure(id, &error);
                 Err(error)
@@ -3047,6 +3172,15 @@ impl MultiTokenManager {
             };
 
             if is_token_expired(&current_creds) || is_token_expiring_soon(&current_creds) {
+                if let Some(remaining) = self.refresh_forbidden_remaining_secs(id) {
+                    return Err(RefreshTokenCooldownError {
+                        message: format!(
+                            "凭据 #{} Token 刷新处于 403 冷却中，{} 秒后重试",
+                            id, remaining
+                        ),
+                    }
+                    .into());
+                }
                 // 确实需要刷新
                 let global_proxy = self.proxy.lock().clone();
                 let effective_proxy = current_creds.effective_proxy(global_proxy.as_ref());
@@ -3062,6 +3196,7 @@ impl MultiTokenManager {
                     let entry = entries.iter_mut().find(|entry| entry.id == id)
                         .ok_or_else(|| anyhow::anyhow!("凭据 #{} 不存在", id))?;
                     merge_refreshed_credentials(&mut entry.credentials, &current_creds, &new_creds)?;
+                    entry.refresh_forbidden_until = None;
                     entry.credentials.clone()
                 };
 
@@ -4123,7 +4258,7 @@ impl MultiTokenManager {
         let now = Instant::now();
         let available = entries
             .iter()
-            .filter(|e| !e.disabled && !e.throttled_until.map(|t| t > now).unwrap_or(false))
+            .filter(|e| !e.disabled && !e.cooldown_until().map(|t| t > now).unwrap_or(false))
             .count();
 
         ManagerSnapshot {
@@ -4192,9 +4327,9 @@ impl MultiTokenManager {
                         None
                     },
                     throttled_remaining_secs: e
-                        .throttled_until
+                        .cooldown_until()
                         .and_then(|t| t.checked_duration_since(now))
-                        .map(|d| d.as_secs())
+                        .map(|d| d.as_secs().saturating_add(u64::from(d.subsec_nanos() > 0)))
                         .filter(|s| *s > 0),
                     endpoint: e.credentials.endpoint.clone(),
                     groups: e.credentials.groups.clone(),
@@ -4286,6 +4421,7 @@ impl MultiTokenManager {
                 entry.refresh_failure_count = 0;
                 entry.disabled_reason = None;
                 entry.throttled_until = None;
+                entry.refresh_forbidden_until = None;
                 entry.clear_self_heal_streak();
             } else {
                 entry.disabled_reason = Some(DisabledReason::Manual);
@@ -4381,10 +4517,7 @@ impl MultiTokenManager {
                 .iter()
                 .filter(|e| {
                     !e.disabled
-                        && !e
-                            .throttled_until
-                            .map(|t| t > throttled_now)
-                            .unwrap_or(false)
+                        && !e.cooldown_until().map(|t| t > throttled_now).unwrap_or(false)
                         && group_matches(&e.credentials.groups, group)
                         && self.cached_model_support(e.id, model) != CachedModelSupport::Unsupported
                 })
@@ -4402,6 +4535,7 @@ impl MultiTokenManager {
             .find(|e| e.id == id)
             .ok_or_else(|| anyhow::anyhow!("凭据不存在: {}", id))?;
         entry.throttled_until = None;
+        entry.refresh_forbidden_until = None;
         entry.account_throttle_hits = 0;
         entry.account_throttle_window_start = None;
         tracing::info!("凭据 #{} 限流冷却已被手动解除", id);
@@ -4474,6 +4608,7 @@ impl MultiTokenManager {
             entry.failure_count = 0;
             entry.refresh_failure_count = 0;
             entry.throttled_until = None;
+            entry.refresh_forbidden_until = None;
             entry.clear_self_heal_streak();
             true
         };
@@ -5197,6 +5332,7 @@ impl MultiTokenManager {
                 success_count: 0,
                 last_used_at: None,
                 throttled_until: None,
+                refresh_forbidden_until: None,
                 account_throttle_hits: 0,
                 account_throttle_window_start: None,
                 rpm_window: VecDeque::new(),
@@ -8000,6 +8136,98 @@ mod tests {
 
         drop(manager);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn refresh_forbidden_cools_down_without_counting_failure() {
+        let first = KiroCredentials {
+            access_token: Some("first-token".to_string()),
+            expires_at: Some((Utc::now() + Duration::hours(1)).to_rfc3339()),
+            ..KiroCredentials::default()
+        };
+        let second = KiroCredentials {
+            access_token: Some("second-token".to_string()),
+            expires_at: Some((Utc::now() + Duration::hours(1)).to_rfc3339()),
+            ..KiroCredentials::default()
+        };
+        let manager =
+            MultiTokenManager::new(Config::default(), vec![first, second], None, None, false)
+                .unwrap();
+
+        assert_eq!(
+            manager.select_next_credential(None, None).map(|(id, _)| id),
+            Some(1)
+        );
+
+        let forbidden = anyhow::Error::new(RefreshTokenForbiddenError {
+            message: "权限不足，无法刷新 Token: 403 ERRORS".to_string(),
+        });
+        assert_eq!(
+            manager.handle_token_refresh_error(1, forbidden).unwrap(),
+            Some(true)
+        );
+
+        let snapshot = manager.snapshot();
+        let entry = snapshot.entries.iter().find(|entry| entry.id == 1).unwrap();
+        assert_eq!(entry.refresh_failure_count, 0);
+        assert!(!entry.disabled);
+        assert_eq!(entry.disabled_reason, None);
+        let remaining = entry.throttled_remaining_secs.unwrap();
+        assert!((299..=300).contains(&remaining), "remaining={remaining}");
+
+        // 冷却期间跳过该凭据
+        assert_eq!(
+            manager.select_next_credential(None, None).map(|(id, _)| id),
+            Some(2)
+        );
+
+        // 冷却期内再次刷新直接失败，不请求上游也不延长/累计失败
+        let error = manager
+            .refresh_or_note(1, &KiroCredentials::default(), None)
+            .await
+            .unwrap_err();
+        assert!(error.downcast_ref::<RefreshTokenCooldownError>().is_some());
+        let entry = manager
+            .snapshot()
+            .entries
+            .into_iter()
+            .find(|entry| entry.id == 1)
+            .unwrap();
+        assert_eq!(entry.refresh_failure_count, 0);
+
+        // 冷却到期后重新参与选号
+        {
+            let mut entries = manager.entries.lock();
+            entries[0].refresh_forbidden_until = Some(Instant::now() - StdDuration::from_secs(1));
+        }
+        assert_eq!(
+            manager.select_next_credential(None, None).map(|(id, _)| id),
+            Some(1)
+        );
+    }
+
+    #[tokio::test]
+    async fn all_refresh_forbidden_credentials_return_retry_after() {
+        let manager = MultiTokenManager::new(
+            Config::default(),
+            vec![KiroCredentials::default(), KiroCredentials::default()],
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        manager.report_refresh_forbidden(1);
+        manager.report_refresh_forbidden(2);
+
+        let error = match manager.acquire_context(None, None).await {
+            Err(error) => error,
+            Ok(_) => panic!("所有凭据刷新 403 冷却时不应获取到调用上下文"),
+        };
+        let rate_limit = error
+            .downcast_ref::<UpstreamRateLimitError>()
+            .expect("所有凭据刷新 403 冷却时应返回带 Retry-After 的限流错误");
+        let retry_after: u64 = rate_limit.retry_after().unwrap().parse().unwrap();
+        assert!((299..=300).contains(&retry_after), "retry_after={retry_after}");
     }
 
     #[test]
