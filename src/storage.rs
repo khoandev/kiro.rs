@@ -107,6 +107,14 @@ pub fn cleanup_usage_before_ms(ts_ms: i64) -> Result<u64> {
     storage.cleanup_usage_before_ms(ts_ms)
 }
 
+/// 轻量健康检查：启用 PostgreSQL 时执行 `SELECT 1`，未启用时直接返回成功。
+pub fn ping() -> Result<()> {
+    match current() {
+        Some(storage) => storage.ping(),
+        None => Ok(()),
+    }
+}
+
 enum Command {
     LoadState {
         key: String,
@@ -125,6 +133,9 @@ enum Command {
     CleanupUsage {
         before_ms: i64,
         reply: SyncSender<Result<u64>>,
+    },
+    Ping {
+        reply: SyncSender<Result<()>>,
     },
 }
 
@@ -190,6 +201,21 @@ impl Storage {
     fn cleanup_usage_before_ms(&self, before_ms: i64) -> Result<u64> {
         self.request(|reply| Command::CleanupUsage { before_ms, reply })
     }
+
+    fn ping(&self) -> Result<()> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .lock()
+            .send(Command::Ping { reply: reply_tx })
+            .map_err(|_| anyhow!("PostgreSQL 工作线程已退出"))?;
+        match reply_rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(anyhow!("PostgreSQL 健康检查超时")),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(anyhow!("PostgreSQL 工作线程已退出"))
+            }
+        }
+    }
 }
 
 fn worker_main(uri: &str, rx: mpsc::Receiver<Command>, ready: SyncSender<Result<()>>) {
@@ -236,8 +262,20 @@ fn worker_main(uri: &str, rx: mpsc::Receiver<Command>, ready: SyncSender<Result<
                 let result = runtime.block_on(usage_cleanup_before(&client, before_ms));
                 let _ = reply.send(result);
             }
+            Command::Ping { reply } => {
+                let result = runtime.block_on(ping_db(&client));
+                let _ = reply.send(result);
+            }
         }
     }
+}
+
+async fn ping_db(client: &Client) -> Result<()> {
+    client
+        .simple_query("SELECT 1")
+        .await
+        .context("PostgreSQL 健康检查失败")?;
+    Ok(())
 }
 
 async fn connect_client(uri: &str) -> Result<Client> {
@@ -403,6 +441,7 @@ mod tests {
             return;
         };
         let storage = Storage::connect(uri.trim()).expect("connect PostgreSQL");
+        storage.ping().expect("ping PostgreSQL");
         let id = uuid::Uuid::new_v4();
         let key = format!("test_{id}");
 

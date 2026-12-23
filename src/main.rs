@@ -2,6 +2,7 @@ mod admin;
 mod admin_ui;
 mod anthropic;
 mod common;
+mod health;
 mod http_client;
 mod image_resize;
 mod kiro;
@@ -496,10 +497,13 @@ async fn main() {
         anthropic_app
     };
 
+    let app = app.merge(health::router());
+
     // 启动服务器
     let addr = format!("{}:{}", config.host, config.port);
     tracing::info!("启动 Anthropic API 端点: {}", addr);
     tracing::info!("可用 API:");
+    tracing::info!("  GET  /health");
     tracing::info!("  GET  /v1/models");
     tracing::info!("  POST /v1/messages");
     tracing::info!("  POST /v1/messages/count_tokens");
